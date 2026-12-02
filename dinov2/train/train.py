@@ -53,7 +53,7 @@ def get_args_parser(add_help: bool = True):
     parser.add_argument("--config-file", default="D:/Deeplearning_code/yolov8/dinov2/dinov2/configs/train/vitl16_short.yaml", metavar="FILE", help="path to config file")
     parser.add_argument(
         "--no-resume",
-        default=False,
+        action="store_true",
         help="Whether to not attempt to resume from the checkpoint directory. ",
     )
     parser.add_argument("--eval-only", action="store_true", help="perform evaluation only")
@@ -95,6 +95,14 @@ For python-based LazyConfig, use "path.key=value".
         default="val",
         choices=["val", "test"]
     )
+
+    parser.add_argument(
+    "--eval-modality",
+    type=str,
+    default="ir",
+    choices=["rgb", "ir"],
+    help="Modality of evaluation dataset"
+)
 
     return parser
 
@@ -346,7 +354,8 @@ def do_evaluate(
     img_size=672,
     visualize=False,
     vis_conf_thr=0.25,
-    draw_gt=True
+    draw_gt=True,
+    modality="rgb"
 ):
 
     device = next(model.parameters()).device
@@ -420,7 +429,8 @@ def do_evaluate(
             predictions = model(
                 images,
                 data_samples=data_samples,
-                mode="predict"
+                mode="predict",
+                modality=modality
             )
 
             for pred, sample in zip(
@@ -635,48 +645,56 @@ def do_train(cfg, model, resume=False):
     model.train()
     device = torch.device("cuda")
 
-    # 冻结 Backbone 时，避免 train() 改变其内部训练状态
+    # 保持冻结的 Backbone 为 eval 状态
     if getattr(model, "freeze_backbone", False):
         model.backbone.eval()
 
-        # 混合精度
+    # 混合精度训练
     fp16_scaler = torch.cuda.amp.GradScaler(
         enabled=True
     )
 
-    # 构建优化器参数组
+    # 获取所有可训练参数
     trainable_params = [
         p for p in model.parameters()
         if p.requires_grad
     ]
 
-    if len(trainable_params) == 0:
-        raise RuntimeError("模型没有可训练参数")
-
-    
-
-    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad,model.parameters()),lr=1e-4,weight_decay=1e-4)
-    fp16_scaler = torch.cuda.amp.GradScaler(enabled=True)
-    trainable_params = [
-            p for p in model.parameters()
-            if p.requires_grad
-        ]
-
     if not trainable_params:
         raise RuntimeError("模型没有可训练参数")
 
+    # 构建优化器参数组
     params_groups = [
-            {
-                "params": trainable_params,
-                "lr_multiplier": 1.0,
-                "wd_multiplier": 1.0,
-                "is_last_layer": False,
-            }
-        ]
+        {
+            "params": trainable_params,
+            "lr_multiplier": 1.0,
+            "wd_multiplier": 1.0,
+            "is_last_layer": False,
+        }
+    ]
 
     optimizer = build_optimizer(
-            cfg, params_groups
-        )
+        cfg,
+        params_groups
+    )
+
+    # 检查 Adapter 参数是否加入优化器
+    optimizer_param_ids = {
+        id(p)
+        for group in optimizer.param_groups
+        for p in group["params"]
+    }
+
+    for name, param in model.modality_adapter.named_parameters():
+
+        if param.requires_grad:
+            assert id(param) in optimizer_param_ids, (
+                f"Adapter parameter missing: {name}"
+            )
+
+    logger.info(
+        "All trainable adapter parameters are in optimizer."
+    )
 
     (
             lr_schedule,
@@ -824,7 +842,8 @@ def do_train(cfg, model, resume=False):
 
         with torch.cuda.amp.autocast(enabled=True):
 
-            losses = model(images,data_samples=data_samples,mode="loss")
+            # losses = model(images,data_samples=data_samples,mode="loss")
+            losses = model(images,data_samples=data_samples,mode="loss",modality="rgb")
 
             loss_dict = {
                 name: (
@@ -848,6 +867,43 @@ def do_train(cfg, model, resume=False):
         # ======================================
 
         fp16_scaler.scale(total_loss).backward()
+        
+        # 仅在训练开始时检查一次梯度
+        if iteration == start_iter:
+
+            print("\n========== Adapter Gradient Check ==========")
+
+            for name, param in model.modality_adapter.named_parameters():
+
+                grad = param.grad
+
+                if grad is None:
+                    print(f"{name}: grad=None")
+
+                else:
+                    grad_norm = (
+                        grad.detach().float().norm().item()
+                        / fp16_scaler.get_scale()
+                    )
+
+                    print(
+                        f"{name}: "
+                        f"grad_norm={grad_norm:.8e}"
+                    )
+
+            print("============================================\n")
+
+            # 检查 RGB Adapter 是否获得梯度
+            assert all(
+                p.grad is not None
+                for p in model.modality_adapter.rgb_adapter.parameters()
+            ), "RGB Adapter has no gradient!"
+
+            # 检查冻结的 DINOv2
+            assert all(
+                p.grad is None
+                for p in model.backbone.parameters()
+            ), "Frozen DINOv2 unexpectedly has gradients!"
 
         # ======================================
         # 6. 梯度裁剪
@@ -907,7 +963,8 @@ def do_train(cfg, model, resume=False):
                 model=model,
                 root=val_root,
                 split="val",
-                img_size=672
+                img_size=672,
+                modality="rgb"
             )
 
             current_map = val_results["mAP50"]
@@ -934,7 +991,7 @@ def do_train(cfg, model, resume=False):
 
                 print(
                     f"Best model saved! "
-                    f"mAP50_95={best_map:.4f}"
+                    f"mAP50={best_map:.4f}"
                 )
             
             # ======================================
@@ -957,10 +1014,6 @@ def do_train(cfg, model, resume=False):
                     f"{no_improve_count}/{patience}"
                 )
 
-            print(
-                f"Best model saved! "
-                f"mAP50={best_map:.4f}"
-            )
 
             # 达到早停条件
             if no_improve_count >= patience:
@@ -1067,16 +1120,15 @@ def main(args):
 
         # 在指定数据集上进行评估
         results = do_evaluate(
-            cfg=cfg,
-            model=model,
-            root=args.eval_root,
-            split=args.eval_split,
-            img_size=672,
-
-            # [新增] 可视化参数
-            visualize=visualize,
-            vis_conf_thr=0.25,
-            draw_gt=True
+                cfg=cfg,
+                model=model,
+                root=args.eval_root,
+                split=args.eval_split,
+                img_size=672,
+                visualize=visualize,
+                vis_conf_thr=0.25,
+                draw_gt=True,
+                modality=args.eval_modality
         )
 
         return results
