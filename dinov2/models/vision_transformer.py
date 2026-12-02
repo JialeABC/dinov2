@@ -19,7 +19,7 @@ import torch.utils.checkpoint
 from torch.nn.init import trunc_normal_
 
 from dinov2.layers import Mlp, PatchEmbed, SwiGLUFFNFused, MemEffAttention, NestedTensorBlock as Block
-from models.AGME import AdaptiveModalityEmbedding
+# from models.AGME import AdaptiveModalityEmbedding
 
 
 logger = logging.getLogger("dinov2")
@@ -113,7 +113,7 @@ class DinoVisionTransformer(nn.Module):
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + self.num_tokens, embed_dim))
 
-        self.adaptive_modality_embed = AdaptiveModalityEmbedding(dim=embed_dim,num_modalities=2,reduction=16)
+        # self.adaptive_modality_embed = AdaptiveModalityEmbedding(dim=embed_dim,num_modalities=2,reduction=16)
 
         assert num_register_tokens >= 0
         self.register_tokens = (
@@ -238,7 +238,7 @@ class DinoVisionTransformer(nn.Module):
 
         x = x + self.interpolate_pos_encoding(x, w, h)
 
-        x = self.adaptive_modality_embed(x, modality_idx)
+        # x = self.adaptive_modality_embed(x, modality_idx)
 
         return x
 

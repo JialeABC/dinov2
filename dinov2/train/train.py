@@ -28,7 +28,21 @@ from dinov2.train.ssl_meta_arch import SSLMetaArch
 
 from datasets.balanced_dataset import BalancedDataset,BalancedBatchSampler
 from models.custom_model import RGBIRDINOv2
+from models.dinov2_detector import (
+    DINOv2Detector,
+    build_data_samples
+)
+from datasets.json_dataset import (
+    LabelMeDataset,
+    detection_collate_fn
+)
 
+import numpy as np
+
+from torch.utils.data import DataLoader
+from mmdet.evaluation.functional import eval_map
+import cv2
+from pathlib import Path
 
 torch.backends.cuda.matmul.allow_tf32 = True  # PyTorch 1.12 sets this to False by default
 logger = logging.getLogger("dinov2")
@@ -60,6 +74,26 @@ For python-based LazyConfig, use "path.key=value".
         default="D:/Deeplearning_code/yolov8/dinov2/output",
         type=str,
         help="Output directory to save logs and checkpoints",
+    )
+    parser.add_argument(
+    "--checkpoint",
+    type=str,
+    default="",
+    help="待评估的模型权重路径"
+)
+
+    parser.add_argument(
+        "--eval-root",
+        type=str,
+        default="D:/A_my_study/minyong/resize/IR_dataset",
+        help="验证集或测试集根目录"
+    )
+
+    parser.add_argument(
+        "--eval-split",
+        type=str,
+        default="val",
+        choices=["val", "test"]
     )
 
     return parser
@@ -138,6 +172,465 @@ def do_test(cfg, model, iteration):
         torch.save({"teacher": new_state_dict}, teacher_ckp_path)
 
 
+def visualize_detection(
+    sample,
+    pred_boxes,
+    pred_scores,
+    pred_labels,
+    save_dir,
+    conf_thr=0.25,
+    draw_gt=True
+):
+
+    # 创建保存目录
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    # 获取原始图片路径
+    image_path = Path(sample.metainfo["img_path"])
+
+    # 读取原始红外图片
+    # 使用 imdecode 兼容 Windows 中文路径
+    image = cv2.imdecode(
+        np.fromfile(str(image_path), dtype=np.uint8),
+        cv2.IMREAD_COLOR
+    )
+
+    if image is None:
+        print(f"Failed to read image: {image_path}")
+        return
+
+    ori_h, ori_w = image.shape[:2]
+
+    # 获取 Resize 后的图片尺寸
+    img_h, img_w = sample.metainfo["img_shape"][:2]
+
+    # 将检测框映射回原始图片尺寸
+    scale_x = ori_w / img_w
+    scale_y = ori_h / img_h
+
+    scale_factor = np.array(
+        [scale_x, scale_y, scale_x, scale_y],
+        dtype=np.float32
+    )
+
+    def convert_box(box):
+
+        box = box * scale_factor
+
+        x1, y1, x2, y2 = box
+
+        x1 = int(np.clip(x1, 0, ori_w - 1))
+        y1 = int(np.clip(y1, 0, ori_h - 1))
+        x2 = int(np.clip(x2, 0, ori_w - 1))
+        y2 = int(np.clip(y2, 0, ori_h - 1))
+
+        return x1, y1, x2, y2
+
+    # 根据图片尺寸设置线宽和字体
+    thickness = max(1, round(min(ori_h, ori_w) / 400))
+    font_scale = max(0.4, thickness * 0.3)
+
+    # ======================================
+    # 1. 绘制真实标注 GT（绿色）
+    # ======================================
+
+    if draw_gt:
+
+        gt_boxes = (
+            sample.gt_instances.bboxes
+            .detach().cpu().numpy()
+        )
+
+        for box in gt_boxes:
+
+            x1, y1, x2, y2 = convert_box(box)
+
+            cv2.rectangle(
+                image,
+                (x1, y1),
+                (x2, y2),
+                (0, 255, 0),
+                thickness
+            )
+
+    # ======================================
+    # 2. 绘制预测结果 Pred（红色）
+    # ======================================
+
+    for box, score, label in zip(
+        pred_boxes,
+        pred_scores,
+        pred_labels
+    ):
+
+        # 过滤低置信度预测框
+        if score < conf_thr:
+            continue
+
+        # 单类别 vehicle
+        if label != 0:
+            continue
+
+        x1, y1, x2, y2 = convert_box(box)
+
+        cv2.rectangle(
+            image,
+            (x1, y1),
+            (x2, y2),
+            (0, 0, 255),
+            thickness
+        )
+
+        # 类别和置信度
+        text = f"vehicle {score:.2f}"
+
+        (text_w, text_h), baseline = cv2.getTextSize(
+            text,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            thickness
+        )
+
+        text_y = max(y1, text_h + baseline + 4)
+
+        # 文字背景
+        cv2.rectangle(
+            image,
+            (x1, text_y - text_h - baseline - 4),
+            (x1 + text_w + 4, text_y),
+            (0, 0, 255),
+            -1
+        )
+
+        # 绘制文字
+        cv2.putText(
+            image,
+            text,
+            (x1 + 2, text_y - baseline - 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale,
+            (255, 255, 255),
+            thickness,
+            cv2.LINE_AA
+        )
+
+    # ======================================
+    # 3. 保存可视化结果
+    # ======================================
+
+    save_path = save_dir / f"{image_path.stem}.png"
+
+    success, encoded_image = cv2.imencode(
+        ".png",
+        image
+    )
+
+    if success:
+
+        encoded_image.tofile(str(save_path))
+
+    else:
+
+        print(f"Failed to save image: {save_path}")
+
+
+
+
+@torch.no_grad()
+def do_evaluate(
+    cfg,
+    model,
+    root,
+    split="val",
+    img_size=672,
+    visualize=False,
+    vis_conf_thr=0.25,
+    draw_gt=True
+):
+
+    device = next(model.parameters()).device
+
+    # 保存原来的训练状态
+    was_training = model.training
+
+    # 切换到评估模式
+    model.eval()
+
+    # 保存所有图片的预测结果和真实标注
+    det_results = []
+    annotations = []
+
+    
+
+    try:
+
+        # 可视化结果保存目录
+        vis_save_dir = os.path.join(
+            cfg.train.output_dir,
+            f"{split}_visualizations"
+        )
+        
+        if visualize:
+    
+            os.makedirs(
+                vis_save_dir,
+                exist_ok=True
+            )
+    
+            print(f"Visualization directory: {vis_save_dir}")
+
+        # 构建验证集或测试集
+        dataset = LabelMeDataset(
+            root=root,
+            split=split,
+            img_size=img_size
+        )
+
+        if len(dataset) == 0:
+            raise RuntimeError(f"{split} dataset is empty")
+
+        data_loader = DataLoader(
+            dataset=dataset,
+            batch_size=2,
+            shuffle=False,
+            num_workers=0,
+            drop_last=False,
+            pin_memory=True,
+            collate_fn=detection_collate_fn
+        )
+
+        # ======================================
+        # 1. 遍历验证集，获取所有预测结果
+        # ======================================
+
+        for data in data_loader:
+
+            images = data["img"].to(
+                device,
+                non_blocking=True
+            )
+
+            data_samples = [
+                sample.to(device)
+                for sample in data["data_samples"]
+            ]
+
+            # Faster R-CNN 推理
+            predictions = model(
+                images,
+                data_samples=data_samples,
+                mode="predict"
+            )
+
+            for pred, sample in zip(
+                predictions,
+                data_samples
+            ):
+
+                # 获取预测结果
+                pred_instances = pred.pred_instances
+
+                pred_boxes = (
+                    pred_instances.bboxes
+                    .detach().cpu().numpy()
+                )
+
+                pred_scores = (
+                    pred_instances.scores
+                    .detach().cpu().numpy()
+                )
+
+                pred_labels = (
+                    pred_instances.labels
+                    .detach().cpu().numpy()
+                )
+
+                # ======================================
+                # 可视化检测结果
+                # ======================================
+
+                if visualize:
+
+                    visualize_detection(
+                        sample=sample,
+                        pred_boxes=pred_boxes,
+                        pred_scores=pred_scores,
+                        pred_labels=pred_labels,
+                        save_dir=vis_save_dir,
+                        conf_thr=vis_conf_thr,
+                        draw_gt=draw_gt
+                    )
+
+                # 单类别 vehicle
+                image_results = []
+
+                for class_id in range(1):
+
+                    mask = pred_labels == class_id
+
+                    class_results = np.concatenate(
+                        [
+                            pred_boxes[mask],
+                            pred_scores[mask, None]
+                        ],
+                        axis=1
+                    )
+
+                    image_results.append(class_results)
+
+                det_results.append(image_results)
+
+                # 获取真实标注
+                gt = sample.gt_instances
+
+                annotations.append(dict(
+                    bboxes=gt.bboxes.cpu().numpy(),
+                    labels=gt.labels.cpu().numpy()
+                ))
+
+        # ======================================
+        # 2. 计算 mAP@0.5
+        # 注意：必须在所有图片推理完成后计算
+        # ======================================
+
+        map50, ap_results = eval_map(
+            det_results,
+            annotations,
+            iou_thr=0.5,
+            dataset=["vehicle"],
+            nproc=1,
+            logger="silent"
+        )
+
+        # ======================================
+        # 3. 计算 Precision 和 Recall
+        # ======================================
+
+        conf_thr = 0.25
+
+        # 筛选满足置信度阈值的预测框
+        filtered_results = [
+            [
+                class_dets[
+                    class_dets[:, 4] >= conf_thr
+                ]
+                for class_dets in image_dets
+            ]
+            for image_dets in det_results
+        ]
+
+        _, pr_results = eval_map(
+            filtered_results,
+            annotations,
+            iou_thr=0.5,
+            dataset=["vehicle"],
+            nproc=1,
+            logger="silent"
+        )
+
+        # 单类别 vehicle
+        class_result = pr_results[0]
+
+        precision_curve = class_result["precision"]
+        recall_curve = class_result["recall"]
+
+        precision = (
+            float(precision_curve[-1])
+            if precision_curve.size > 0
+            else 0.0
+        )
+
+        recall = (
+            float(recall_curve[-1])
+            if recall_curve.size > 0
+            else 0.0
+        )
+
+        # ======================================
+        # 4. 计算 mAP@0.75
+        # ======================================
+
+        map75, _ = eval_map(
+            det_results,
+            annotations,
+            iou_thr=0.75,
+            dataset=["vehicle"],
+            nproc=1,
+            logger="silent"
+        )
+
+        # ======================================
+        # 5. 计算 mAP@0.5:0.95
+        # 复用已经计算过的 map50 和 map75
+        # ======================================
+
+        ap_list = []
+
+        for iou_thr in np.linspace(0.5, 0.95, 10):
+
+            if np.isclose(iou_thr, 0.5):
+
+                ap = map50
+
+            elif np.isclose(iou_thr, 0.75):
+
+                ap = map75
+
+            else:
+
+                ap, _ = eval_map(
+                    det_results,
+                    annotations,
+                    iou_thr=float(iou_thr),
+                    dataset=["vehicle"],
+                    nproc=1,
+                    logger="silent"
+                )
+
+            ap_list.append(ap)
+
+        map5095 = float(np.mean(ap_list))
+
+        # ======================================
+        # 6. 保存评价指标
+        # ======================================
+
+        results = {
+            "Precision": precision,
+            "Recall": recall,
+            "mAP50": float(map50),
+            "mAP75": float(map75),
+            "mAP50_95": map5095
+        }
+
+        # ======================================
+        # 7. 输出评价结果
+        # ======================================
+
+        print(f"\n========== {split} results ==========")
+
+        print(f"Images:       {len(dataset)}")
+        print(f"Confidence:   {conf_thr:.2f}")
+        print(f"Precision:    {precision:.4f}")
+        print(f"Recall:       {recall:.4f}")
+        print(f"mAP@0.5:      {map50:.4f}")
+        print(f"mAP@0.75:     {map75:.4f}")
+        print(f"mAP@0.5:0.95: {map5095:.4f}")
+
+        print("====================================")
+
+        return results
+
+    finally:
+
+        # 恢复原来的训练状态
+        model.train(was_training)
+
+        if getattr(model, "freeze_backbone", False):
+            model.backbone.eval()
+
+
 def do_train(cfg, model, resume=False):
     model.train()
     device = torch.device("cuda")
@@ -160,47 +653,45 @@ def do_train(cfg, model, resume=False):
     if len(trainable_params) == 0:
         raise RuntimeError("模型没有可训练参数")
 
-    params_groups = [
-        {
-            "params": trainable_params,
-            "lr_multiplier": 1.0,
-            "wd_multiplier": 1.0,
-            "is_last_layer": False,
-        }
-    ]
+    
 
-    optimizer = build_optimizer(cfg, params_groups)
+    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad,model.parameters()),lr=1e-4,weight_decay=1e-4)
+    fp16_scaler = torch.cuda.amp.GradScaler(enabled=True)
+    trainable_params = [
+            p for p in model.parameters()
+            if p.requires_grad
+        ]
+
+    if not trainable_params:
+        raise RuntimeError("模型没有可训练参数")
+
+    params_groups = [
+            {
+                "params": trainable_params,
+                "lr_multiplier": 1.0,
+                "wd_multiplier": 1.0,
+                "is_last_layer": False,
+            }
+        ]
+
+    optimizer = build_optimizer(
+            cfg, params_groups
+        )
 
     (
-        lr_schedule,
-        wd_schedule,
-        momentum_schedule,
-        teacher_temp_schedule,
-        last_layer_lr_schedule,
-    ) = build_schedulers(cfg)
-
-    inputs_dtype = torch.half
-    # fp16_scaler = model.fp16_scaler  # for mixed precision training
-
-    # setup optimizer
-
-    # optimizer = build_optimizer(cfg, model.get_params_groups())
-    # (
-    #     lr_schedule,
-    #     wd_schedule,
-    #     momentum_schedule,
-    #     teacher_temp_schedule,
-    #     last_layer_lr_schedule,
-    # ) = build_schedulers(cfg)
-
-    # checkpointer
-    # checkpointer = FSDPCheckpointer(model, cfg.train.output_dir, optimizer=optimizer, save_to_disk=True)
+            lr_schedule,
+            wd_schedule,
+            _,
+            _,
+            last_layer_lr_schedule
+        ) = build_schedulers(cfg)
+    
     checkpointer = Checkpointer(
-    model,
-    cfg.train.output_dir,
-    optimizer=optimizer,
-    save_to_disk=True
-)
+        model,
+        cfg.train.output_dir,
+        optimizer=optimizer,
+        save_to_disk=True
+    )
 
     start_iter = checkpointer.resume_or_load(cfg.MODEL.WEIGHTS, resume=resume).get("iteration", -1) + 1
 
@@ -241,102 +732,34 @@ def do_train(cfg, model, resume=False):
             local_crops_size=cfg.crops.local_crops_size,
         )
 
-
-    def collate_rgbir(samples,original_collate_fn):
-    # samples:
-    # [
-    #   (DINO_augmented_image, modality_id),
-    #   ...
-    # ]
-
-        modality_ids = torch.tensor(
-            [sample[1] for sample in samples],
-            dtype=torch.long
-        )
-
-        # 保留原始 DINOv2 Collate
-        data = original_collate_fn(samples)
-
-        # DINOv2 的 Global Crops 通常按裁剪视图分组
-        # 假设每张图像产生两个 Global Crops
-        num_global_crops = 2
-
-        data["modality_ids"] = modality_ids.repeat(
-            num_global_crops
-        )
-
-        return data
-
-    original_collate_fn = partial(
-    collate_data_and_cast,
-    mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
-    mask_probability=cfg.ibot.mask_sample_probability,
-    n_tokens=n_tokens,
-    mask_generator=mask_generator,
-    dtype=inputs_dtype,
-)
-
-    collate_fn = partial(
-        collate_rgbir,
-        original_collate_fn=original_collate_fn
+    # dataset = ImageFolder("D:/A_my_study/minyong/resize/dinov2_dataset", transform=data_transform)
+    dataset = LabelMeDataset(
+        root="D:/A_my_study/minyong/resize/dinov2_dataset",
+        split="train",
+        img_size=672
     )
-
-    # collate_fn = partial(
-    #     collate_data_and_cast,
-    #     mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
-    #     mask_probability=cfg.ibot.mask_sample_probability,
-    #     n_tokens=n_tokens,
-    #     mask_generator=mask_generator,
-    #     dtype=inputs_dtype,
-    # )
-
-    # setup data loader
-
-    # dataset = make_dataset(
-    #     dataset_str=cfg.train.dataset_path,
-    #     transform=data_transform,
-    #     target_transform=lambda _: (),
-    # )
-
-    # dataset = ImageFolder("D:/Deeplearning_code/yolov8/dinov2/datasets/imagenet/train", transform=data_transform)
     # 分别构建两个数据集
-    visible_dataset = ImageFolder("D:/A_my_study/minyong/resize/dinov2", transform=data_transform)
-    infrared_dataset = ImageFolder("D:/A_my_study/sample_inf_10%", transform=data_transform)
+    # visible_dataset = ImageFolder("D:/A_my_study/minyong/resize/dinov2", transform=data_transform)
+    # infrared_dataset = ImageFolder("D:/A_my_study/sample_inf_10%", transform=data_transform)
 
     # 均衡采样
-    dataset = BalancedDataset(visible_dataset,infrared_dataset)
+    # dataset = BalancedDataset(visible_dataset,infrared_dataset)
 
     num_batches = max_iter - start_iter
 
-    batch_sampler = BalancedBatchSampler(
-        dataset=dataset,
-        batch_size=cfg.train.batch_size_per_gpu,
-        num_batches=num_batches,
-        seed=cfg.train.seed + start_iter
-    )
 
-    data_loader = torch.utils.data.DataLoader(
-        dataset=dataset,
-        batch_sampler=batch_sampler,
-        num_workers=cfg.train.num_workers,
-        pin_memory=True,
-        collate_fn=collate_fn
-    )
+    data_loader = make_data_loader(
+    dataset=dataset,
+    batch_size=cfg.train.batch_size_per_gpu,
+    num_workers=cfg.train.num_workers,
+    shuffle=True,
+    seed=cfg.train.seed,
+    sampler_type=SamplerType.INFINITE,
+    sampler_advance=start_iter * cfg.train.batch_size_per_gpu,
+    drop_last=True,
+    collate_fn=detection_collate_fn
+)
 
-    # sampler_type = SamplerType.INFINITE
-    # sampler_type = SamplerType.SHARDED_INFINITE
-    # data_loader = make_data_loader(
-    #     dataset=dataset,
-    #     batch_size=cfg.train.batch_size_per_gpu,
-    #     num_workers=cfg.train.num_workers,
-    #     shuffle=True,
-    #     seed=start_iter,  # TODO: Fix this -- cfg.train.seed
-    #     sampler_type=sampler_type,
-    #     sampler_advance=0,  # TODO(qas): fix this -- start_iter * cfg.train.batch_size_per_gpu,
-    #     drop_last=True,
-    #     collate_fn=collate_fn,
-    # )
-    # data_loader = DataLoader(dataset, batch_size=64, shuffle=False, num_workers=4)
 
     # training loop
 
@@ -352,6 +775,24 @@ def do_train(cfg, model, resume=False):
     print("max_iter =", max_iter)
     print("start_iter =", start_iter)
 
+    best_map = -1.0
+
+    # ======================================
+    # 早停策略参数
+    # ======================================
+
+    patience = 10
+    min_delta = 0.001
+    no_improve_count = 0
+    early_stop_best = -1.0
+
+    # 每三个 epoch 验证一次
+    eval_period = 3 * OFFICIAL_EPOCH_LENGTH
+
+    val_root = (
+        "D:/A_my_study/minyong/resize/dinov2_dataset"
+    )
+
     for data in metric_logger.log_every(
         data_loader,
         10,
@@ -359,50 +800,23 @@ def do_train(cfg, model, resume=False):
         max_iter,
         start_iter,
     ):
-        # current_batch_size = data["collated_global_crops"].shape[0] / 2
+
         if iteration > max_iter:
             return
-
+        
         # apply schedules
 
         lr = lr_schedule[iteration]
         wd = wd_schedule[iteration]
-        # mom = momentum_schedule[iteration]
-        # teacher_temp = teacher_temp_schedule[iteration]
+
         last_layer_lr = last_layer_lr_schedule[iteration]
         apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
 
-        # ======================================
-        # 2. 获取 RGB / IR 数据
-        # ======================================
 
-        images = data["collated_global_crops"].to(
-            device,
-            non_blocking=True
-        )
-
-        modality_ids = data["modality_ids"].to(
-            device,
-            non_blocking=True
-        )
-
-        assert len(modality_ids) == len(images), (
-            "modality_ids 和 images 数量不一致"
-        )
-
-        rgb_images = images[modality_ids == 0]
-        ir_images = images[modality_ids == 1]
-
-        # 避免某个 Batch 只有一种模态
-        if rgb_images.shape[0] == 0 or ir_images.shape[0] == 0:
-            raise RuntimeError(
-                "当前 Batch 缺少 RGB 或 IR 数据，"
-                "需要检查 BalancedDataset 和 Sampler"
-            )
-
-        current_batch_size = images.shape[0] // 2
-
-
+        images = data["img"].to(device,non_blocking=True)
+        current_batch_size = images.shape[0]
+        data_samples = [sample.to(device) for sample in data["data_samples"]]
+        
         # compute losses
 
         optimizer.zero_grad(set_to_none=True)
@@ -410,21 +824,24 @@ def do_train(cfg, model, resume=False):
 
         with torch.cuda.amp.autocast(enabled=True):
 
-            outputs = model(
-                rgb_images,
-                ir_images
+            losses = model(images,data_samples=data_samples,mode="loss")
+
+            loss_dict = {
+                name: (
+                    value.mean()
+                    if isinstance(value, torch.Tensor)
+                    else sum(v.mean() for v in value)
+                )
+                for name, value in losses.items()
+            }
+
+            total_loss = sum(
+                v for k, v in loss_dict.items()
+                if "loss" in k
             )
 
-            # 假设模型返回各项损失
-            # loss_dict = {"loss_orth": outputs["loss_orth"],"loss_align": outputs["loss_align"]}
-            loss_dict = {
-                            "loss_orth": outputs["loss_orth"],
-                            "loss_align": outputs["loss_align"],
-                            "loss_preserve": 0.1 * outputs["loss_preserve"]
-                        }
-
-
-            total_loss = sum(loss_dict.values())
+            # 兼容部分返回多项 loss 的版本
+            total_loss = total_loss.sum()
 
         # ======================================
         # 5. 反向传播
@@ -456,34 +873,124 @@ def do_train(cfg, model, resume=False):
         # 8. 记录损失
         # ======================================
 
-        loss_dict_reduced = {
-            k: v.detach().item()
-            for k, v in loss_dict.items()
-        }
-
-        losses_reduced = sum(
-            loss_dict_reduced.values()
-        )
-
-        if not math.isfinite(losses_reduced):
-            raise RuntimeError(
-                f"Loss 出现 NaN 或 Inf: {losses_reduced}"
-            )
-
         metric_logger.update(
+            loss=total_loss.detach().item(),
+            loss_rpn_cls=loss_dict["loss_rpn_cls"].detach().item(),
+            loss_rpn_bbox=loss_dict["loss_rpn_bbox"].detach().item(),
+            loss_cls=loss_dict["loss_cls"].detach().item(),
+            loss_bbox=loss_dict["loss_bbox"].detach().item(),
             lr=lr,
-            wd=wd,
-            current_batch_size=current_batch_size,
-            total_loss=losses_reduced,
-            **loss_dict_reduced
+            wd=wd
         )
-
         # ======================================
         # 9. 保存模型
         # ======================================
 
+        # periodic_checkpointer.step(iteration)
+
+        # iteration += 1
+        # ==============================
+
         periodic_checkpointer.step(iteration)
 
+        # ==============================
+        # 定期进行红外验证集评估
+        # ==============================
+
+        if (
+            (iteration + 1) % eval_period == 0
+            or (iteration + 1) == max_iter
+        ):
+
+            val_results = do_evaluate(
+                cfg=cfg,
+                model=model,
+                root=val_root,
+                split="val",
+                img_size=672
+            )
+
+            current_map = val_results["mAP50"]
+
+            # 保存验证集表现最好的模型
+            if current_map > best_map:
+
+                best_map = current_map
+
+                best_model_path = os.path.join(
+                    cfg.train.output_dir,
+                    "model_best.pth"
+                )
+
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "iteration": iteration,
+                        "best_map": best_map,
+                        "metrics": val_results
+                    },
+                    best_model_path
+                )
+
+                print(
+                    f"Best model saved! "
+                    f"mAP50_95={best_map:.4f}"
+                )
+            
+            # ======================================
+            # 12. Early Stopping
+            # ======================================
+
+            if current_map > early_stop_best + min_delta:
+
+                early_stop_best = current_map
+                no_improve_count = 0
+
+                print("Early stopping counter reset.")
+
+            else:
+
+                no_improve_count += 1
+
+                print(
+                    f"Early stopping counter: "
+                    f"{no_improve_count}/{patience}"
+                )
+
+            print(
+                f"Best model saved! "
+                f"mAP50={best_map:.4f}"
+            )
+
+            # 达到早停条件
+            if no_improve_count >= patience:
+
+                print("\nEarly stopping triggered!")
+
+                print(
+                    f"Stopped at iteration: "
+                    f"{iteration + 1}"
+                )
+
+                print(
+                    f"Stopped at epoch: "
+                    f"{(iteration + 1) / OFFICIAL_EPOCH_LENGTH:.2f}"
+                )
+
+                print(
+                    f"Best mAP50: {best_map:.4f}"
+                )
+
+                # 保存早停时的完整训练检查点
+                checkpointer.save(
+                    "model_early_stop",
+                    iteration=iteration,
+                    best_map=best_map,
+                    early_stop_best=early_stop_best,
+                    no_improve_count=no_improve_count
+                )
+
+                break
         iteration += 1
 
     metric_logger.synchronize_between_processes()
@@ -493,86 +1000,86 @@ def do_train(cfg, model, resume=False):
         for k, meter in metric_logger.meters.items()
     }
 
-        # clip gradients
-
-        # if fp16_scaler is not None:
-        #     if cfg.optim.clip_grad:
-        #         fp16_scaler.unscale_(optimizer)
-        #         torch.nn.utils.clip_grad_norm_(model.parameters(),max_norm=cfg.optim.clip_grad)
-        #         # for v in model.student.values():
-        #         #     v.clip_grad_norm_(cfg.optim.clip_grad)
-        #     fp16_scaler.step(optimizer)
-        #     fp16_scaler.update()
-        # else:
-        #     if cfg.optim.clip_grad:
-        #         # for v in model.student.values():
-        #         #     v.clip_grad_norm_(cfg.optim.clip_grad)
-        #         torch.nn.utils.clip_grad_norm_(model.parameters(),max_norm=cfg.optim.clip_grad)
-        #     optimizer.step()
-
-        # perform teacher EMA update
-
-        # model.update_teacher(mom)
-
-        # logging
-
-        # if distributed.get_global_size() > 1:
-        #     for v in loss_dict.values():
-        #         torch.distributed.all_reduce(v)
-        # loss_dict_reduced = {k: v.item() / distributed.get_global_size() for k, v in loss_dict.items()}
-
-        # if math.isnan(sum(loss_dict_reduced.values())):
-        #     logger.info("NaN detected")
-        #     raise AssertionError
-        # losses_reduced = sum(loss for loss in loss_dict_reduced.values())
-
-    #     metric_logger.update(lr=lr)
-    #     metric_logger.update(wd=wd)
-    #     metric_logger.update(mom=mom)
-    #     metric_logger.update(last_layer_lr=last_layer_lr)
-    #     metric_logger.update(current_batch_size=current_batch_size)
-    #     metric_logger.update(total_loss=losses_reduced, **loss_dict_reduced)
-
-    #     # checkpointing and testing
-
-    #     if cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0:
-    #         do_test(cfg, model, f"training_{iteration}")
-    #         torch.cuda.synchronize()
-    #     periodic_checkpointer.step(iteration)
-
-    #     iteration = iteration + 1
-    # metric_logger.synchronize_between_processes()
-    # return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
-
 
 def main(args):
     cfg = setup(args)
-
+    cfg.student.arch = "vit_small"
+    cfg.student.patch_size = 14
     cfg.student.block_chunks = 0
 
     student_backbone, teacher_backbone, embed_dim = build_model_from_cfg(cfg)
     checkpoint = torch.load("D:/Deeplearning_code/yolov8/dinov2/weights/dinov2_vits14_pretrain.pth",map_location="cpu",weights_only=True)
+    student_backbone.load_state_dict(checkpoint,strict=True)
+    del teacher_backbone
 
-    # 3. 将预训练权重加载到 student_backbone
-    msg = student_backbone.load_state_dict(checkpoint,strict=True)
+
+    # [修改] 删除重复加载 DINOv2 预训练权重的代码
     print("DINOv2 预训练权重加载成功！")
     print("Embedding dimension:", embed_dim)
-    model = RGBIRDINOv2(backbone=student_backbone, freeze_backbone=True)
-    model = model.cuda()
 
-    # dinov2_model = SSLMetaArch(cfg).to(torch.device("cuda"))
-    # model = RGBIRDINOv2(backbone=dinov2_model.student["backbone"], freeze_backbone=True)
-    # model.prepare_for_distributed_training()
+    model = DINOv2Detector(
+        backbone=student_backbone,
+        freeze_backbone=True,
+        num_classes=1
+    ).cuda()
 
     logger.info("Model:\n{}".format(model))
+
+    # ======================================
+    # 单独验证或测试已有模型
+    # ======================================
+
     if args.eval_only:
-        iteration = (
-            FSDPCheckpointer(model, save_dir=cfg.train.output_dir)
-            .resume_or_load(cfg.MODEL.WEIGHTS, resume=not args.no_resume)
-            .get("iteration", -1)
-            + 1
+
+        device = torch.device("cuda")
+
+        model = model.to(device)
+
+        checkpoint_path = args.checkpoint
+
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(checkpoint_path)
+
+        # 加载已经训练好的完整检测模型
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location="cpu"
         )
-        return do_test(cfg, model, f"manual_{iteration}")
+
+        model.load_state_dict(
+            checkpoint["model"],
+            strict=True
+        )
+
+        print(f"Loaded checkpoint: {checkpoint_path}")
+
+        model.eval()
+
+        # ======================================
+        # [新增] 判断是否开启可视化
+        # ======================================
+
+        visualize = (args.eval_split == "test")
+
+        print(f"Evaluation split: {args.eval_split}")
+        print(f"Dataset root: {args.eval_root}")
+        print(f"Visualization: {visualize}")
+
+        # 在指定数据集上进行评估
+        results = do_evaluate(
+            cfg=cfg,
+            model=model,
+            root=args.eval_root,
+            split=args.eval_split,
+            img_size=672,
+
+            # [新增] 可视化参数
+            visualize=visualize,
+            vis_conf_thr=0.25,
+            draw_gt=True
+        )
+
+        return results
 
     do_train(cfg, model, resume=not args.no_resume)
 
