@@ -26,8 +26,7 @@ from dinov2.utils.utils import CosineScheduler
 
 from dinov2.train.ssl_meta_arch import SSLMetaArch
 
-from datasets.balanced_dataset import BalancedDataset,BalancedBatchSampler
-from models.custom_model import RGBIRDINOv2
+
 from models.dinov2_detector import (
     DINOv2Detector,
     build_data_samples
@@ -35,6 +34,9 @@ from models.dinov2_detector import (
 from datasets.json_dataset import (
     LabelMeDataset,
     detection_collate_fn
+)
+from datasets.unlabeled_ir_dataset import (
+    UnlabeledIRDataset
 )
 
 import numpy as np
@@ -53,7 +55,7 @@ def get_args_parser(add_help: bool = True):
     parser.add_argument("--config-file", default="D:/Deeplearning_code/yolov8/dinov2/dinov2/configs/train/vitl16_short.yaml", metavar="FILE", help="path to config file")
     parser.add_argument(
         "--no-resume",
-        default=False,
+        action="store_true",
         help="Whether to not attempt to resume from the checkpoint directory. ",
     )
     parser.add_argument("--eval-only", action="store_true", help="perform evaluation only")
@@ -61,9 +63,9 @@ def get_args_parser(add_help: bool = True):
     parser.add_argument(
         "opts",
         help="""
-Modify config options at the end of the command. For Yacs configs, use
-space-separated "PATH.KEY VALUE" pairs.
-For python-based LazyConfig, use "path.key=value".
+        Modify config options at the end of the command. For Yacs configs, use
+        space-separated "PATH.KEY VALUE" pairs.
+        For python-based LazyConfig, use "path.key=value".
         """.strip(),
         default=None,
         nargs=argparse.REMAINDER,
@@ -80,12 +82,12 @@ For python-based LazyConfig, use "path.key=value".
     type=str,
     default="",
     help="待评估的模型权重路径"
-)
+    )
 
     parser.add_argument(
         "--eval-root",
         type=str,
-        default="D:/A_my_study/minyong/resize/IR_dataset",
+        default="D:/A_my_study/minyong/dinov2_inf",
         help="验证集或测试集根目录"
     )
 
@@ -94,6 +96,35 @@ For python-based LazyConfig, use "path.key=value".
         type=str,
         default="val",
         choices=["val", "test"]
+    )
+
+    parser.add_argument(
+    "--eval-modality",
+    type=str,
+    default="ir",
+    choices=["rgb", "ir"],
+    help="Modality of evaluation dataset"
+)
+
+    parser.add_argument(
+    "--rgb-root",
+    type=str,
+    default="D:/A_my_study/minyong/resize/dinov2_dataset",
+    help="带标注可见光数据集根目录"
+)
+
+    parser.add_argument(
+        "--ir-root",
+        type=str,
+        default="D:/A_my_study/minyong/dinov2_inf",
+        help="无标注红外训练数据集根目录"
+    )
+
+    parser.add_argument(
+        "--ir-batch-size",
+        type=int,
+        default=4,
+        help="红外训练批次大小"
     )
 
     return parser
@@ -346,7 +377,8 @@ def do_evaluate(
     img_size=672,
     visualize=False,
     vis_conf_thr=0.25,
-    draw_gt=True
+    draw_gt=True,
+    modality="rgb"
 ):
 
     device = next(model.parameters()).device
@@ -420,7 +452,8 @@ def do_evaluate(
             predictions = model(
                 images,
                 data_samples=data_samples,
-                mode="predict"
+                mode="predict",
+                modality=modality
             )
 
             for pred, sample in zip(
@@ -631,52 +664,60 @@ def do_evaluate(
             model.backbone.eval()
 
 
-def do_train(cfg, model, resume=False):
+def do_train(cfg, model, args, resume=False):
     model.train()
     device = torch.device("cuda")
 
-    # 冻结 Backbone 时，避免 train() 改变其内部训练状态
+    # 保持冻结的 Backbone 为 eval 状态
     if getattr(model, "freeze_backbone", False):
         model.backbone.eval()
 
-        # 混合精度
+    # 混合精度训练
     fp16_scaler = torch.cuda.amp.GradScaler(
         enabled=True
     )
 
-    # 构建优化器参数组
+    # 获取所有可训练参数
     trainable_params = [
         p for p in model.parameters()
         if p.requires_grad
     ]
 
-    if len(trainable_params) == 0:
-        raise RuntimeError("模型没有可训练参数")
-
-    
-
-    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad,model.parameters()),lr=1e-4,weight_decay=1e-4)
-    fp16_scaler = torch.cuda.amp.GradScaler(enabled=True)
-    trainable_params = [
-            p for p in model.parameters()
-            if p.requires_grad
-        ]
-
     if not trainable_params:
         raise RuntimeError("模型没有可训练参数")
 
+    # 构建优化器参数组
     params_groups = [
-            {
-                "params": trainable_params,
-                "lr_multiplier": 1.0,
-                "wd_multiplier": 1.0,
-                "is_last_layer": False,
-            }
-        ]
+        {
+            "params": trainable_params,
+            "lr_multiplier": 1.0,
+            "wd_multiplier": 1.0,
+            "is_last_layer": False,
+        }
+    ]
 
     optimizer = build_optimizer(
-            cfg, params_groups
-        )
+        cfg,
+        params_groups
+    )
+
+    # 检查 Adapter 参数是否加入优化器
+    optimizer_param_ids = {
+        id(p)
+        for group in optimizer.param_groups
+        for p in group["params"]
+    }
+
+    for name, param in model.modality_adapter.named_parameters():
+
+        if param.requires_grad:
+            assert id(param) in optimizer_param_ids, (
+                f"Adapter parameter missing: {name}"
+            )
+
+    logger.info(
+        "All trainable adapter parameters are in optimizer."
+    )
 
     (
             lr_schedule,
@@ -732,33 +773,108 @@ def do_train(cfg, model, resume=False):
             local_crops_size=cfg.crops.local_crops_size,
         )
 
-    # dataset = ImageFolder("D:/A_my_study/minyong/resize/dinov2_dataset", transform=data_transform)
-    dataset = LabelMeDataset(
-        root="D:/A_my_study/minyong/resize/dinov2_dataset",
+#     # dataset = ImageFolder("D:/A_my_study/minyong/resize/dinov2_dataset", transform=data_transform)
+#     dataset = LabelMeDataset(
+#         root="D:/A_my_study/minyong/resize/dinov2_dataset",
+#         split="train",
+#         img_size=672
+#     )
+
+#     num_batches = max_iter - start_iter
+
+
+#     data_loader = make_data_loader(
+#     dataset=dataset,
+#     batch_size=cfg.train.batch_size_per_gpu,
+#     num_workers=cfg.train.num_workers,
+#     shuffle=True,
+#     seed=cfg.train.seed,
+#     sampler_type=SamplerType.INFINITE,
+#     sampler_advance=start_iter * cfg.train.batch_size_per_gpu,
+#     drop_last=True,
+#     collate_fn=detection_collate_fn
+# )
+    
+    # ==========================================
+    # 1. RGB Dataset（带标注）
+    # ==========================================
+
+    rgb_dataset = LabelMeDataset(
+        root=args.rgb_root,
         split="train",
         img_size=672
     )
-    # 分别构建两个数据集
-    # visible_dataset = ImageFolder("D:/A_my_study/minyong/resize/dinov2", transform=data_transform)
-    # infrared_dataset = ImageFolder("D:/A_my_study/sample_inf_10%", transform=data_transform)
 
-    # 均衡采样
-    # dataset = BalancedDataset(visible_dataset,infrared_dataset)
+    # ==========================================
+    # 2. IR Dataset（无标注）
+    # ==========================================
 
-    num_batches = max_iter - start_iter
+    ir_dataset = UnlabeledIRDataset(
+        root=args.ir_root,
+        split="train",
+        img_size=672
+    )
 
+    # ==========================================
+    # 3. RGB DataLoader
+    # ==========================================
 
-    data_loader = make_data_loader(
-    dataset=dataset,
-    batch_size=cfg.train.batch_size_per_gpu,
-    num_workers=cfg.train.num_workers,
-    shuffle=True,
-    seed=cfg.train.seed,
-    sampler_type=SamplerType.INFINITE,
-    sampler_advance=start_iter * cfg.train.batch_size_per_gpu,
-    drop_last=True,
-    collate_fn=detection_collate_fn
-)
+    rgb_data_loader = make_data_loader(
+        dataset=rgb_dataset,
+        batch_size=cfg.train.batch_size_per_gpu,
+        num_workers=cfg.train.num_workers,
+        shuffle=True,
+        seed=cfg.train.seed,
+        sampler_type=SamplerType.INFINITE,
+        sampler_advance=(
+            start_iter * cfg.train.batch_size_per_gpu
+        ),
+        drop_last=True,
+        collate_fn=detection_collate_fn
+    )
+
+    # ==========================================
+    # 4. IR DataLoader
+    # ==========================================
+
+    ir_data_loader = make_data_loader(
+        dataset=ir_dataset,
+        batch_size=args.ir_batch_size,
+        num_workers=cfg.train.num_workers,
+        shuffle=True,
+        seed=cfg.train.seed + 1,
+        sampler_type=SamplerType.INFINITE,
+        sampler_advance=(
+            start_iter * args.ir_batch_size
+        ),
+        drop_last=True
+    )
+
+    # 创建红外数据迭代器
+    ir_iterator = iter(ir_data_loader)
+
+    # ==========================================
+    # 5. 数据集信息
+    # ==========================================
+
+    logger.info(
+        f"RGB training images: {len(rgb_dataset)}"
+    )
+
+    logger.info(
+        f"IR training images: {len(ir_dataset)}"
+    )
+
+    logger.info(
+        f"RGB batch size: {cfg.train.batch_size_per_gpu}"
+    )
+
+    logger.info(
+        f"IR batch size: {args.ir_batch_size}"
+    )
+
+    assert len(rgb_dataset) > 0
+    assert len(ir_dataset) > 0
 
 
     # training loop
@@ -789,12 +905,11 @@ def do_train(cfg, model, resume=False):
     # 每三个 epoch 验证一次
     eval_period = 3 * OFFICIAL_EPOCH_LENGTH
 
-    val_root = (
-        "D:/A_my_study/minyong/resize/dinov2_dataset"
-    )
+    rgb_val_root = args.rgb_root
+    ir_val_root = args.ir_root
 
-    for data in metric_logger.log_every(
-        data_loader,
+    for rgb_data in metric_logger.log_every(
+        rgb_data_loader,
         10,
         header,
         max_iter,
@@ -803,6 +918,33 @@ def do_train(cfg, model, resume=False):
 
         if iteration > max_iter:
             return
+
+        # ==========================================
+        # RGB 数据：带标注
+        # ==========================================
+
+        rgb_images = rgb_data["img"].to(
+            device,
+            non_blocking=True
+        )
+
+        rgb_data_samples = [
+            sample.to(device)
+            for sample in rgb_data["data_samples"]
+        ]
+
+        current_batch_size = rgb_images.shape[0]
+
+        # ==========================================
+        # IR 数据：无标注
+        # ==========================================
+
+        ir_data = next(ir_iterator)
+
+        ir_images = ir_data["img"].to(
+            device,
+            non_blocking=True
+        )
         
         # apply schedules
 
@@ -811,20 +953,28 @@ def do_train(cfg, model, resume=False):
 
         last_layer_lr = last_layer_lr_schedule[iteration]
         apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
-
-
-        images = data["img"].to(device,non_blocking=True)
-        current_batch_size = images.shape[0]
-        data_samples = [sample.to(device) for sample in data["data_samples"]]
         
         # compute losses
 
+        
+        # ======================================
+        # 计算双模态训练损失
+        # ======================================
+
         optimizer.zero_grad(set_to_none=True)
-        # loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
 
         with torch.cuda.amp.autocast(enabled=True):
 
-            losses = model(images,data_samples=data_samples,mode="loss")
+            # ======================================
+            # 1. RGB 有监督检测
+            # ======================================
+
+            rgb_losses = model(
+                rgb_images,
+                data_samples=rgb_data_samples,
+                mode="loss",
+                modality="rgb"
+            )
 
             loss_dict = {
                 name: (
@@ -832,22 +982,102 @@ def do_train(cfg, model, resume=False):
                     if isinstance(value, torch.Tensor)
                     else sum(v.mean() for v in value)
                 )
-                for name, value in losses.items()
+                for name, value in rgb_losses.items()
             }
 
-            total_loss = sum(
+            loss_det = sum(
                 v for k, v in loss_dict.items()
                 if "loss" in k
             )
 
-            # 兼容部分返回多项 loss 的版本
-            total_loss = total_loss.sum()
+            # ======================================
+            # 2. IR 无标注特征提取
+            # ======================================
+
+            # 当前阶段只检查红外前向传播
+            # 暂时不计算红外梯度，节省显存
+            if iteration == start_iter:
+
+                with torch.no_grad():
+
+                    ir_features = model(
+                        ir_images,
+                        mode="features",
+                        modality="ir"
+                    )
+
+                    ir_dense_features = ir_features[-1]
+
+                    print("\n========== Dual Modality Check ==========")
+
+                    print("RGB images:", rgb_images.shape)
+                    print("IR images:", ir_images.shape)
+                    print("IR dense features:", ir_dense_features.shape)
+                    print("Detection loss:", loss_det.detach().item())
+
+                    assert torch.isfinite(ir_dense_features).all()
+
+                    print("=========================================\n")
+
+                    del ir_features, ir_dense_features
+
+            # ======================================
+            # 3. Prototype Transfer Loss（待实现）
+            # ======================================
+
+            # loss_transfer = ...
+
+            # 当前阶段只有 RGB 检测损失
+            total_loss = loss_det
+
+            # 后续完整联合训练：
+            # total_loss = loss_det + lambda_transfer * loss_transfer
 
         # ======================================
-        # 5. 反向传播
+        # 4. 反向传播
         # ======================================
 
         fp16_scaler.scale(total_loss).backward()
+
+        
+
+        
+        # 仅在训练开始时检查一次梯度
+        if iteration == start_iter:
+
+            print("\n========== Adapter Gradient Check ==========")
+
+            for name, param in model.modality_adapter.named_parameters():
+
+                grad = param.grad
+
+                if grad is None:
+                    print(f"{name}: grad=None")
+
+                else:
+                    grad_norm = (
+                        grad.detach().float().norm().item()
+                        / fp16_scaler.get_scale()
+                    )
+
+                    print(
+                        f"{name}: "
+                        f"grad_norm={grad_norm:.8e}"
+                    )
+
+            print("============================================\n")
+
+            # 检查 RGB Adapter 是否获得梯度
+            assert all(
+                p.grad is not None
+                for p in model.modality_adapter.rgb_adapter.parameters()
+            ), "RGB Adapter has no gradient!"
+
+            # 检查冻结的 DINOv2
+            assert all(
+                p.grad is None
+                for p in model.backbone.parameters()
+            ), "Frozen DINOv2 unexpectedly has gradients!"
 
         # ======================================
         # 6. 梯度裁剪
@@ -886,11 +1116,6 @@ def do_train(cfg, model, resume=False):
         # 9. 保存模型
         # ======================================
 
-        # periodic_checkpointer.step(iteration)
-
-        # iteration += 1
-        # ==============================
-
         periodic_checkpointer.step(iteration)
 
         # ==============================
@@ -905,9 +1130,10 @@ def do_train(cfg, model, resume=False):
             val_results = do_evaluate(
                 cfg=cfg,
                 model=model,
-                root=val_root,
+                root=rgb_val_root,
                 split="val",
-                img_size=672
+                img_size=672,
+                modality="rgb"
             )
 
             current_map = val_results["mAP50"]
@@ -934,7 +1160,7 @@ def do_train(cfg, model, resume=False):
 
                 print(
                     f"Best model saved! "
-                    f"mAP50_95={best_map:.4f}"
+                    f"mAP50={best_map:.4f}"
                 )
             
             # ======================================
@@ -957,10 +1183,6 @@ def do_train(cfg, model, resume=False):
                     f"{no_improve_count}/{patience}"
                 )
 
-            print(
-                f"Best model saved! "
-                f"mAP50={best_map:.4f}"
-            )
 
             # 达到早停条件
             if no_improve_count >= patience:
@@ -1067,21 +1289,20 @@ def main(args):
 
         # 在指定数据集上进行评估
         results = do_evaluate(
-            cfg=cfg,
-            model=model,
-            root=args.eval_root,
-            split=args.eval_split,
-            img_size=672,
-
-            # [新增] 可视化参数
-            visualize=visualize,
-            vis_conf_thr=0.25,
-            draw_gt=True
+                cfg=cfg,
+                model=model,
+                root=args.eval_root,
+                split=args.eval_split,
+                img_size=672,
+                visualize=visualize,
+                vis_conf_thr=0.25,
+                draw_gt=True,
+                modality=args.eval_modality
         )
 
         return results
 
-    do_train(cfg, model, resume=not args.no_resume)
+    do_train(cfg, model, args=args, resume=not args.no_resume)
 
 
 if __name__ == "__main__":

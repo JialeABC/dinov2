@@ -1,3 +1,5 @@
+###########有了modality adapter#############
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -8,6 +10,8 @@ from mmengine.structures import InstanceData
 from mmdet.registry import MODELS
 from mmdet.structures import DetDataSample
 from mmdet.utils import register_all_modules
+from models.modality_adapter import ModalityAdapter
+from contextlib import contextmanager
 
 
 register_all_modules(init_default_scope=True)
@@ -37,11 +41,32 @@ class DINOv2Backbone(nn.Module):
             self.backbone.eval()
         
         
+        self.modality_adapter = ModalityAdapter(hidden_channels=16)
+
+        self.modality = "rgb"
 
     def init_weights(self):
         # 已经加载DINOv2预训练权重，
         # 避免MMDetection再次初始化主干
         pass
+
+    @contextmanager
+    def use_modality(self, modality):
+
+        modality = modality.lower()
+
+        if modality not in ("rgb", "ir"):
+            raise ValueError(
+                f"Unsupported modality: {modality}"
+            )
+
+        previous_modality = self.modality
+        self.modality = modality
+
+        try:
+            yield
+        finally:
+            self.modality = previous_modality
 
     def train(self, mode=True):
         super().train(mode)
@@ -52,8 +77,29 @@ class DINOv2Backbone(nn.Module):
         return self
 
     
-    def extract_features(self, x):
+    def extract_features(self, x, modality="rgb"):
 
+        # 1. 模态适配
+        x = self.modality_adapter(
+            x,
+            modality=modality
+        )
+
+        # 2. 适配后必须为三通道
+        if x.shape[1] != 3:
+            raise ValueError(
+                "DINOv2 expects three-channel images."
+            )
+
+        H, W = x.shape[-2:]
+
+        if H % 224 != 0 or W % 224 != 0:
+            raise ValueError(
+                f"Invalid image size: {(H, W)}. "
+                "H and W must be divisible by 224."
+            )
+
+        # 3. 提取共享DINOv2特征
         features = self.backbone.get_intermediate_layers(
             x,
             n=self.out_indices,
@@ -64,23 +110,18 @@ class DINOv2Backbone(nn.Module):
 
         return features
 
-    def forward(self, x):
+    def forward(self, x, modality=None):
 
-        B, C, H, W = x.shape
+        if modality is None:
+            modality = self.modality
 
-        if C != 3:
-            raise ValueError(
-                "DINOv2 expects three-channel images."
-            )
+        H, W = x.shape[-2:]
 
-        if H % 224 != 0 or W % 224 != 0:
-            raise ValueError(
-                f"Invalid image size: {(H, W)}. "
-                "H and W must be divisible by 224."
-            )
+        f1, f2, f3, f4 = self.extract_features(
+            x,
+            modality=modality
+        )
 
-        # 提取4个Transformer Block的特征
-        f1, f2, f3, f4 = self.extract_features(x)
 
         # 构建标准检测步长的特征图
         c2 = F.interpolate(
@@ -330,6 +371,10 @@ class DINOv2Detector(nn.Module):
         return self.detector.backbone.backbone
 
     @property
+    def modality_adapter(self):
+        return self.detector.backbone.modality_adapter
+
+    @property
     def neck(self):
         return self.detector.neck
 
@@ -341,60 +386,67 @@ class DINOv2Detector(nn.Module):
     def roi_head(self):
         return self.detector.roi_head
 
-    def extract_features(self, images):
+    def extract_features(self, images, modality="rgb"):
 
         return self.detector.backbone.extract_features(
-            images
+            images,
+            modality=modality
         )
 
     def forward(
         self,
         images,
         data_samples=None,
-        mode=None
+        mode=None,
+        modality="rgb"
     ):
 
         if mode is None:
             mode = "loss" if self.training else "predict"
 
-        if mode == "loss":
+        if mode == "features":
 
-            if data_samples is None:
+            return self.extract_features(
+                images,
+                modality=modality
+            )
+
+        # 为MMDetection内部的Backbone指定模态
+        with self.detector.backbone.use_modality(modality):
+
+            if mode == "loss":
+
+                if data_samples is None:
+                    raise ValueError(
+                        "Training requires labeled data_samples."
+                    )
+
+                losses = self.detector.loss(
+                    images,
+                    data_samples
+                )
+
+                return losses
+
+            elif mode == "predict":
+
+                if data_samples is None:
+                    data_samples = build_data_samples(
+                        images
+                    )
+
+                predictions = self.detector.predict(
+                    images,
+                    data_samples,
+                    rescale=False
+                )
+
+                return predictions
+
+            else:
                 raise ValueError(
-                    "Training requires labeled data_samples."
+                    f"Unsupported mode: {mode}"
                 )
-
-            losses = self.detector.loss(
-                images,
-                data_samples
-            )
-
-            return losses
-
-        elif mode == "predict":
-
-            if data_samples is None:
-
-                data_samples = build_data_samples(
-                    images
-                )
-
-            predictions = self.detector.predict(
-                images,
-                data_samples,
-                rescale=False
-            )
-
-            return predictions
-
-        elif mode == "features":
-
-            return self.extract_features(images)
-
-        else:
-            raise ValueError(
-                f"Unsupported mode: {mode}"
-            )
 
 
 def build_data_samples(
