@@ -701,22 +701,36 @@ def do_train(cfg, model, args, resume=False):
         params_groups
     )
 
-    # 检查 Adapter 参数是否加入优化器
+    
+    # 检查 AGME 参数是否加入优化器
     optimizer_param_ids = {
         id(p)
         for group in optimizer.param_groups
         for p in group["params"]
     }
 
-    for name, param in model.modality_adapter.named_parameters():
+    agme_named_params = [
+        (name, param)
+        for name, param in model.named_parameters()
+        if "agme" in name.split(".")
+    ]
 
-        if param.requires_grad:
-            assert id(param) in optimizer_param_ids, (
-                f"Adapter parameter missing: {name}"
-            )
+    assert len(agme_named_params) > 0, (
+        "AGME module not found!"
+    )
+
+    for name, param in agme_named_params:
+
+        assert param.requires_grad, (
+            f"AGME parameter is frozen: {name}"
+        )
+
+        assert id(param) in optimizer_param_ids, (
+            f"AGME parameter missing: {name}"
+        )
 
     logger.info(
-        "All trainable adapter parameters are in optimizer."
+        "All AGME parameters are in optimizer."
     )
 
     (
@@ -933,7 +947,7 @@ def do_train(cfg, model, args, resume=False):
             for sample in rgb_data["data_samples"]
         ]
 
-        current_batch_size = rgb_images.shape[0]
+        # current_batch_size = rgb_images.shape[0]
 
         # ==========================================
         # IR 数据：无标注
@@ -1042,42 +1056,59 @@ def do_train(cfg, model, args, resume=False):
         
 
         
-        # 仅在训练开始时检查一次梯度
-        if iteration == start_iter:
 
-            print("\n========== Adapter Gradient Check ==========")
+        # ==========================================
+        # AGME Gradient Check
+        # ==========================================
 
-            for name, param in model.modality_adapter.named_parameters():
+        if iteration - start_iter < 5:
+
+            print("\n========== AGME Gradient Check ==========")
+
+            for name, param in agme_named_params:
 
                 grad = param.grad
 
-                if grad is None:
-                    print(f"{name}: grad=None")
+                assert grad is not None, (
+                    f"AGME parameter has no gradient: {name}"
+                )
 
-                else:
-                    grad_norm = (
-                        grad.detach().float().norm().item()
+                grad_norm = (
+                    grad.detach().float().norm().item()
+                    / fp16_scaler.get_scale()
+                )
+
+                print(
+                    f"{name}: "
+                    f"grad_norm={grad_norm:.8e}"
+                )
+
+                # 分别检查 RGB 和 IR 模态先验
+                if name.endswith("modality_embed"):
+
+                    grad_rgb = (
+                        grad[0].detach().float().norm().item()
                         / fp16_scaler.get_scale()
                     )
 
-                    print(
-                        f"{name}: "
-                        f"grad_norm={grad_norm:.8e}"
+                    grad_ir = (
+                        grad[1].detach().float().norm().item()
+                        / fp16_scaler.get_scale()
                     )
 
-            print("============================================\n")
+                    print(f"RGB embedding grad: {grad_rgb:.8e}")
+                    print(f"IR embedding grad:  {grad_ir:.8e}")
 
-            # 检查 RGB Adapter 是否获得梯度
-            assert all(
-                p.grad is not None
-                for p in model.modality_adapter.rgb_adapter.parameters()
-            ), "RGB Adapter has no gradient!"
+            # 检查 DINOv2 原始冻结参数
+            for name, param in model.backbone.named_parameters():
 
-            # 检查冻结的 DINOv2
-            assert all(
-                p.grad is None
-                for p in model.backbone.parameters()
-            ), "Frozen DINOv2 unexpectedly has gradients!"
+                if not param.requires_grad:
+
+                    assert param.grad is None, (
+                        f"Frozen parameter has gradient: {name}"
+                    )
+
+            print("=========================================\n")
 
         # ======================================
         # 6. 梯度裁剪
@@ -1231,7 +1262,29 @@ def main(args):
 
     student_backbone, teacher_backbone, embed_dim = build_model_from_cfg(cfg)
     checkpoint = torch.load("D:/Deeplearning_code/yolov8/dinov2/weights/dinov2_vits14_pretrain.pth",map_location="cpu",weights_only=True)
-    student_backbone.load_state_dict(checkpoint,strict=True)
+    # 加载 DINOv2 官方预训练权重
+    missing_keys, unexpected_keys = student_backbone.load_state_dict(
+        checkpoint,
+        strict=False
+    )
+
+    print("Missing keys:", missing_keys)
+    print("Unexpected keys:", unexpected_keys)
+
+    # 只允许新增的 AGME 参数缺失
+    expected_missing = {
+        f"agme.{name}"
+        for name in student_backbone.agme.state_dict()
+    }
+
+    assert set(missing_keys) == expected_missing, (
+        f"Unexpected missing keys: {missing_keys}"
+    )
+
+    assert len(unexpected_keys) == 0, (
+        f"Unexpected keys: {unexpected_keys}"
+    )
+
     del teacher_backbone
 
 
@@ -1244,6 +1297,32 @@ def main(args):
         freeze_backbone=True,
         num_classes=1
     ).cuda()
+
+    
+    # ==========================================
+    # 单独解冻 AGME 参数
+    # ==========================================
+
+    for param in student_backbone.agme.parameters():
+        param.requires_grad = True
+
+    print("\n========== AGME Parameters ==========")
+
+    agme_param_count = 0
+
+    for name, param in student_backbone.agme.named_parameters():
+
+        print(
+            f"{name}: "
+            f"shape={tuple(param.shape)}, "
+            f"requires_grad={param.requires_grad}"
+        )
+
+        agme_param_count += param.numel()
+
+    print(f"AGME parameters: {agme_param_count:,}")
+
+    print("=====================================\n")
 
     logger.info("Model:\n{}".format(model))
 

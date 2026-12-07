@@ -19,7 +19,7 @@ import torch.utils.checkpoint
 from torch.nn.init import trunc_normal_
 
 from dinov2.layers import Mlp, PatchEmbed, SwiGLUFFNFused, MemEffAttention, NestedTensorBlock as Block
-# from models.AGME import AdaptiveModalityEmbedding
+from models.AGME import AGME
 
 
 logger = logging.getLogger("dinov2")
@@ -98,6 +98,9 @@ class DinoVisionTransformer(nn.Module):
         norm_layer = partial(nn.LayerNorm, eps=1e-6)
 
         self.num_features = self.embed_dim = embed_dim  # num_features for consistency with other models
+
+        self.agme = AGME(embed_dim=embed_dim,reduction=16)
+
         self.num_tokens = 1
         self.n_blocks = depth
         self.num_heads = num_heads
@@ -217,11 +220,16 @@ class DinoVisionTransformer(nn.Module):
         patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
         return torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1).to(previous_dtype)
 
-    def prepare_tokens_with_masks(self, x, masks=None):
+    def prepare_tokens_with_masks(self, x, masks=None,modality="rgb"):
         B, nc, w, h = x.shape
         x = self.patch_embed(x)
+
+        dynamic_embed = self.agme(x,modality=modality)
+
         if masks is not None:
             x = torch.where(masks.unsqueeze(-1), self.mask_token.to(x.dtype).unsqueeze(0), x)
+
+        x = x + dynamic_embed.to(x.dtype)
 
         x = torch.cat((self.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
         x = x + self.interpolate_pos_encoding(x, w, h)
@@ -236,7 +244,7 @@ class DinoVisionTransformer(nn.Module):
                 dim=1,
             )
 
-        x = x + self.interpolate_pos_encoding(x, w, h)
+        # x = x + self.interpolate_pos_encoding(x, w, h)
 
         # x = self.adaptive_modality_embed(x, modality_idx)
 
@@ -313,6 +321,7 @@ class DinoVisionTransformer(nn.Module):
         reshape: bool = False,
         return_class_token: bool = False,
         norm=True,
+        modality=None
     ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor]]]:
 
         if self.bag_of_channels:

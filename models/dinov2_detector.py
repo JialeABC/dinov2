@@ -105,7 +105,8 @@ class DINOv2Backbone(nn.Module):
             n=self.out_indices,
             reshape=True,
             return_class_token=False,
-            norm=True
+            norm=True,
+            modality=modality
         )
 
         return features
