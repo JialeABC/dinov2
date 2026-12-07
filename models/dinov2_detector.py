@@ -394,17 +394,69 @@ class DINOv2Detector(nn.Module):
             modality=modality
         )
 
+    
+    def extract_dense_features(
+        self,
+        images,
+        modality="rgb",
+        layer_idx=-1,
+        normalize=False
+    ):
+        """
+        Extract native dense patch features for
+        cross-modal prototype learning.
+
+        Args:
+            images: [B, C, H, W]
+            modality: "rgb" or "ir"
+            layer_idx: index in extracted feature tuple
+            normalize: whether to apply L2 normalization
+
+        Returns:
+            dense_features: [B, D, H_patch, W_patch]
+        """
+
+        # Reuse the existing feature extraction pipeline
+        features = self.extract_features(
+            images,
+            modality=modality
+        )
+
+        # Default: last Transformer feature map
+        dense_features = features[layer_idx]
+
+        if dense_features.ndim != 4:
+            raise ValueError(
+                f"Expected 4D dense features, "
+                f"got {dense_features.shape}"
+            )
+
+        # Optional channel-wise L2 normalization
+        if normalize:
+            dense_features = F.normalize(
+                dense_features,
+                p=2,
+                dim=1,
+                eps=1e-6
+            )
+
+        return dense_features
+
+    
     def forward(
         self,
         images,
         data_samples=None,
         mode=None,
-        modality="rgb"
+        modality="rgb",
+        layer_idx=-1,
+        normalize=False
     ):
 
         if mode is None:
             mode = "loss" if self.training else "predict"
 
+        # Existing multi-layer feature extraction
         if mode == "features":
 
             return self.extract_features(
@@ -412,7 +464,17 @@ class DINOv2Detector(nn.Module):
                 modality=modality
             )
 
-        # 为MMDetection内部的Backbone指定模态
+        # NEW: Dense semantic feature extraction
+        if mode == "dense_features":
+
+            return self.extract_dense_features(
+                images,
+                modality=modality,
+                layer_idx=layer_idx,
+                normalize=normalize
+            )
+
+        # Existing detection pipeline
         with self.detector.backbone.use_modality(modality):
 
             if mode == "loss":

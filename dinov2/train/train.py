@@ -26,6 +26,10 @@ from dinov2.utils.utils import CosineScheduler
 
 from dinov2.train.ssl_meta_arch import SSLMetaArch
 
+from models.prototype.prototype_bank import (
+    build_rgb_prototype_bank
+)
+
 
 from models.dinov2_detector import (
     DINOv2Detector,
@@ -125,6 +129,113 @@ def get_args_parser(add_help: bool = True):
         type=int,
         default=4,
         help="红外训练批次大小"
+    )
+
+
+    
+    # ==============================================
+    # MPCSM: RGB Prototype Bank Construction
+    # ==============================================
+
+    parser.add_argument(
+        "--build-prototype-bank",
+        action="store_true",
+        help="Build RGB foreground-background "
+            "multi-prototype bank."
+    )
+
+    parser.add_argument(
+        "--prototype-bank-path",
+        type=str,
+        default="",
+        help="Output path of RGB prototype bank."
+    )
+
+    parser.add_argument(
+        "--num-fg-prototypes",
+        type=int,
+        default=8
+    )
+
+    parser.add_argument(
+        "--num-bg-prototypes",
+        type=int,
+        default=8
+    )
+
+    parser.add_argument(
+        "--fg-threshold",
+        type=float,
+        default=0.3
+    )
+
+    parser.add_argument(
+        "--bg-threshold",
+        type=float,
+        default=0.0
+    )
+
+    parser.add_argument(
+        "--bg-expand-ratio",
+        type=float,
+        default=1.2
+    )
+
+    parser.add_argument(
+        "--max-bg-per-image",
+        type=int,
+        default=64
+    )
+
+    parser.add_argument(
+        "--max-fg-features",
+        type=int,
+        default=200000
+    )
+
+    parser.add_argument(
+        "--max-bg-features",
+        type=int,
+        default=200000
+    )
+
+    parser.add_argument(
+        "--prototype-seed",
+        type=int,
+        default=42
+    )
+
+    parser.add_argument(
+        "--prototype-cluster-device",
+        type=str,
+        default="cuda",
+        choices=["cuda", "cpu"]
+    )
+
+    
+    # ==========================================
+    # Prototype Learning Configuration
+    # ==========================================
+
+    parser.add_argument(
+        "--check-dense-features",
+        action="store_true",
+        help="Check dense RGB features for prototype learning"
+    )
+
+    parser.add_argument(
+        "--prototype-layer",
+        type=int,
+        default=-1,
+        choices=[0, 1, 2, 3, -1],
+        help="Index of DINOv2 feature layer"
+    )
+
+    parser.add_argument(
+        "--prototype-batch-size",
+        type=int,
+        default=2,
+        help="Batch size for offline prototype construction"
     )
 
     return parser
@@ -662,6 +773,437 @@ def do_evaluate(
 
         if getattr(model, "freeze_backbone", False):
             model.backbone.eval()
+
+
+
+@torch.no_grad()
+def do_check_dense_features(cfg, model, args):
+    """
+    Stage 1.1:
+    Check RGB dense patch features and GT annotations
+    before foreground-background prototype construction.
+    """
+
+    device = next(model.parameters()).device
+
+    model.eval()
+
+    # ==========================================
+    # 1. Build labeled RGB training dataset
+    # ==========================================
+
+    rgb_dataset = LabelMeDataset(
+        root=args.rgb_root,
+        split="train",
+        img_size=672
+    )
+
+    if len(rgb_dataset) == 0:
+        raise RuntimeError("RGB training dataset is empty.")
+
+    rgb_data_loader = DataLoader(
+        dataset=rgb_dataset,
+        batch_size=args.prototype_batch_size,
+        shuffle=False,
+        num_workers=0,
+        drop_last=False,
+        pin_memory=True,
+        collate_fn=detection_collate_fn
+    )
+
+    print("\n" + "=" * 60)
+    print("Stage 1.1: RGB Dense Feature Extraction")
+    print("=" * 60)
+
+    print("RGB dataset size:", len(rgb_dataset))
+    print("Feature layer:", args.prototype_layer)
+
+    # ==========================================
+    # 2. Read one real RGB batch
+    # ==========================================
+
+    rgb_data = next(iter(rgb_data_loader))
+
+    rgb_images = rgb_data["img"].to(
+        device,
+        non_blocking=True
+    )
+
+    rgb_data_samples = [
+        sample.to(device)
+        for sample in rgb_data["data_samples"]
+    ]
+
+    B, C, H, W = rgb_images.shape
+
+    print("\n[RGB Input]")
+    print("Image shape:", rgb_images.shape)
+    print("Image dtype:", rgb_images.dtype)
+    print("Image min:", rgb_images.min().item())
+    print("Image max:", rgb_images.max().item())
+
+    # ==========================================
+    # 3. Extract native DINOv2 patch features
+    # ==========================================
+
+    dense_features = model(
+        rgb_images,
+        mode="dense_features",
+        modality="rgb",
+        layer_idx=args.prototype_layer,
+        normalize=False
+    )
+
+    B_feat, D, H_patch, W_patch = dense_features.shape
+
+    print("\n[Dense Features]")
+    print("Feature shape:", dense_features.shape)
+    print("Feature dimension:", D)
+    print("Patch grid:", (H_patch, W_patch))
+    print("Patches per image:", H_patch * W_patch)
+
+    print("Feature dtype:", dense_features.dtype)
+    print("Feature mean:", dense_features.mean().item())
+    print("Feature std:", dense_features.std().item())
+
+    print(
+        "Contains NaN:",
+        torch.isnan(dense_features).any().item()
+    )
+
+    print(
+        "Contains Inf:",
+        torch.isinf(dense_features).any().item()
+    )
+
+    assert B_feat == B
+    assert torch.isfinite(dense_features).all()
+
+    patch_size = cfg.student.patch_size
+
+    assert H_patch == H // patch_size
+    assert W_patch == W // patch_size
+
+    # ==========================================
+    # 4. Check L2 normalization
+    # ==========================================
+
+    normalized_features = torch.nn.functional.normalize(
+        dense_features.float(),
+        p=2,
+        dim=1,
+        eps=1e-6
+    )
+
+    norms = normalized_features.norm(
+        p=2,
+        dim=1
+    )
+
+    print("\n[L2 Normalization]")
+    print("Norm mean:", norms.mean().item())
+    print("Norm min:", norms.min().item())
+    print("Norm max:", norms.max().item())
+
+    assert torch.allclose(
+        norms,
+        torch.ones_like(norms),
+        atol=1e-4
+    ), "Invalid normalized feature norms."
+
+    # ==========================================
+    # 5. Check GT bounding boxes
+    # ==========================================
+
+    total_gt = 0
+
+    print("\n[Ground Truth Annotations]")
+
+    for i, sample in enumerate(rgb_data_samples):
+
+        gt_boxes = sample.gt_instances.bboxes
+        gt_labels = sample.gt_instances.labels
+
+        num_gt = len(gt_boxes)
+        total_gt += num_gt
+
+        print(f"\nImage {i}:")
+        print("Image path:", sample.metainfo.get("img_path"))
+        print("Image shape:", sample.metainfo.get("img_shape"))
+        print("GT boxes shape:", gt_boxes.shape)
+        print("GT labels shape:", gt_labels.shape)
+        print("Number of vehicles:", num_gt)
+
+        assert gt_boxes.ndim == 2
+        assert gt_boxes.shape[1] == 4
+        assert len(gt_labels) == num_gt
+
+        if num_gt == 0:
+            continue
+
+        assert torch.isfinite(gt_boxes).all()
+        assert (gt_labels == 0).all()
+
+        # Check valid xyxy coordinates
+        assert (gt_boxes[:, 2] > gt_boxes[:, 0]).all()
+        assert (gt_boxes[:, 3] > gt_boxes[:, 1]).all()
+
+        assert (gt_boxes[:, 0::2] >= 0).all()
+        assert (gt_boxes[:, 1::2] >= 0).all()
+
+        assert (gt_boxes[:, 0::2] <= W + 1e-4).all()
+        assert (gt_boxes[:, 1::2] <= H + 1e-4).all()
+
+        print("First 3 GT boxes:")
+        print(gt_boxes[:3].detach().cpu())
+
+        # ======================================
+        # 6. Map GT boxes to the patch grid
+        # ======================================
+
+        scale_x = W_patch / W
+        scale_y = H_patch / H
+
+        gt_boxes_patch = gt_boxes.float().clone()
+
+        gt_boxes_patch[:, 0::2] *= scale_x
+        gt_boxes_patch[:, 1::2] *= scale_y
+
+        print("First 3 GT boxes in patch coordinates:")
+        print(gt_boxes_patch[:3].detach().cpu())
+
+        box_widths = (
+            gt_boxes_patch[:, 2]
+            - gt_boxes_patch[:, 0]
+        )
+
+        box_heights = (
+            gt_boxes_patch[:, 3]
+            - gt_boxes_patch[:, 1]
+        )
+
+        print(
+            "Mean GT width in patches:",
+            box_widths.mean().item()
+        )
+
+        print(
+            "Mean GT height in patches:",
+            box_heights.mean().item()
+        )
+
+    print("\n[Summary]")
+    print("Total images:", B)
+    print("Total GT vehicles:", total_gt)
+    print("Feature dimension:", D)
+    print("Feature grid:", (H_patch, W_patch))
+
+    if total_gt == 0:
+        print("Warning: no vehicles in the sampled batch.")
+
+    print("Dense feature extraction passed.")
+    print("=" * 60 + "\n")
+
+
+
+
+@torch.no_grad()
+def do_build_prototype_bank(
+    cfg,
+    model,
+    args
+):
+    """
+    Offline RGB multi-prototype bank
+    construction for MPCSM.
+    """
+
+    device = next(
+        model.parameters()
+    ).device
+
+    model.eval()
+
+    # ==========================================
+    # 1. RGB training dataset only
+    # ==========================================
+
+    rgb_dataset = LabelMeDataset(
+
+        root=args.rgb_root,
+
+        split="train",
+
+        img_size=672
+    )
+
+    rgb_loader = DataLoader(
+
+        rgb_dataset,
+
+        batch_size=args.prototype_batch_size,
+
+        shuffle=False,
+
+        num_workers=0,
+
+        drop_last=False,
+
+        pin_memory=True,
+
+        collate_fn=detection_collate_fn
+    )
+
+    if len(rgb_dataset) == 0:
+
+        raise RuntimeError(
+            "RGB training dataset is empty."
+        )
+
+    # ==========================================
+    # 2. Prototype bank output path
+    # ==========================================
+
+    save_path = args.prototype_bank_path
+
+    if not save_path:
+
+        save_path = os.path.join(
+
+            args.output_dir,
+
+            "rgb_prototype_bank.pt"
+        )
+
+    # ==========================================
+    # 3. Configuration information
+    # ==========================================
+
+    print("=" * 60)
+
+    print(
+        "MPCSM: RGB Prototype Bank Construction"
+    )
+
+    print("=" * 60)
+
+    print("RGB root:", args.rgb_root)
+
+    print(
+        "RGB training images:",
+        len(rgb_dataset)
+    )
+
+    print(
+        "Checkpoint:",
+        args.checkpoint
+    )
+
+    print(
+        "Feature layer:",
+        args.prototype_layer
+    )
+
+    print(
+        "FG prototypes:",
+        args.num_fg_prototypes
+    )
+
+    print(
+        "BG prototypes:",
+        args.num_bg_prototypes
+    )
+
+    print(
+        "FG threshold:",
+        args.fg_threshold
+    )
+
+    print(
+        "BG threshold:",
+        args.bg_threshold
+    )
+
+    print(
+        "Output path:",
+        save_path
+    )
+
+    # ==========================================
+    # 4. Build prototype knowledge bank
+    # ==========================================
+
+    prototype_bank = build_rgb_prototype_bank(
+
+        model=model,
+
+        data_loader=rgb_loader,
+
+        device=device,
+
+        save_path=save_path,
+
+        layer_idx=args.prototype_layer,
+
+        patch_size=int(
+            cfg.student.patch_size
+        ),
+
+        fg_threshold=args.fg_threshold,
+
+        bg_threshold=args.bg_threshold,
+
+        bg_expand_ratio=args.bg_expand_ratio,
+
+        max_bg_per_image=args.max_bg_per_image,
+
+        max_fg_features=args.max_fg_features,
+
+        max_bg_features=args.max_bg_features,
+
+        num_fg_prototypes=args.num_fg_prototypes,
+
+        num_bg_prototypes=args.num_bg_prototypes,
+
+        max_iters=100,
+
+        tol=1e-4,
+
+        chunk_size=16384,
+
+        seed=args.prototype_seed,
+
+        cluster_device=(
+            args.prototype_cluster_device
+        ),
+
+        metadata={
+
+            "checkpoint":
+                os.path.abspath(
+                    args.checkpoint
+                ),
+
+            "rgb_root":
+                os.path.abspath(
+                    args.rgb_root
+                ),
+
+            "dataset_split": "train",
+
+            "dataset_size":
+                len(rgb_dataset),
+
+            "image_size": (672, 672),
+
+            "backbone_arch":
+                str(cfg.student.arch)
+        }
+    )
+
+    return prototype_bank
+
+
 
 
 def do_train(cfg, model, args, resume=False):
@@ -1325,6 +1867,91 @@ def main(args):
     print("=====================================\n")
 
     logger.info("Model:\n{}".format(model))
+
+
+    
+    # ==============================================
+    # MPCSM: Offline RGB Prototype Bank Construction
+    # ==============================================
+
+    if args.build_prototype_bank:
+
+        checkpoint_path = args.checkpoint
+
+        if not os.path.isfile(checkpoint_path):
+
+            raise FileNotFoundError(
+                checkpoint_path
+            )
+
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location="cpu"
+        )
+
+        model.load_state_dict(
+
+            checkpoint["model"],
+
+            strict=True
+        )
+
+        print(
+            "Loaded AGME checkpoint:",
+            checkpoint_path
+        )
+
+        del checkpoint
+
+        model.eval()
+
+        return do_build_prototype_bank(
+
+            cfg=cfg,
+
+            model=model,
+
+            args=args
+        )
+
+
+    
+    # ==========================================
+    # Stage 1.1: Dense Feature Extraction Check
+    # ==========================================
+
+    if args.check_dense_features:
+
+        checkpoint_path = args.checkpoint
+
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(checkpoint_path)
+
+        # Load trained AGME detector
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location="cpu"
+        )
+
+        model.load_state_dict(
+            checkpoint["model"],
+            strict=True
+        )
+
+        print(
+            f"Loaded AGME checkpoint: "
+            f"{checkpoint_path}"
+        )
+
+        del checkpoint
+
+        model.eval()
+
+        return do_check_dense_features(
+            cfg=cfg,
+            model=model,
+            args=args
+        )
 
     # ======================================
     # 单独验证或测试已有模型
