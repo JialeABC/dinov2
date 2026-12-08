@@ -8,7 +8,12 @@ import logging
 import math
 import os
 from functools import partial
+from unittest import result
 from xml.parsers.expat import model
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch.nn.functional as F
 
 from fvcore.common.checkpoint import Checkpointer, PeriodicCheckpointer
 import torch
@@ -28,6 +33,9 @@ from dinov2.train.ssl_meta_arch import SSLMetaArch
 
 from models.prototype.prototype_bank import (
     build_rgb_prototype_bank
+)
+from models.prototype.dense_matching import (
+    DenseCrossModalPrototypeMatching
 )
 
 
@@ -144,12 +152,6 @@ def get_args_parser(add_help: bool = True):
             "multi-prototype bank."
     )
 
-    parser.add_argument(
-        "--prototype-bank-path",
-        type=str,
-        default="",
-        help="Output path of RGB prototype bank."
-    )
 
     parser.add_argument(
         "--num-fg-prototypes",
@@ -236,6 +238,56 @@ def get_args_parser(add_help: bool = True):
         type=int,
         default=2,
         help="Batch size for offline prototype construction"
+    )
+
+    # ==========================================
+    # Dense Cross-modal Prototype Matching
+    # ==========================================
+
+    parser.add_argument(
+        "--eval-prototype-matching",
+        action="store_true",
+        help="Evaluate dense cross-modal prototype matching."
+    )
+
+    parser.add_argument(
+        "--prototype-bank-path",
+        type=str,
+        default="output/rgb_prototype_bank.pt",
+        help="Path to the RGB prototype bank."
+    )
+
+    parser.add_argument(
+        "--matching-aggregation",
+        type=str,
+        default="max",
+        choices=["max", "mean", "topk", "soft"],
+        help="Multi-prototype similarity aggregation."
+    )
+
+    parser.add_argument(
+        "--matching-topk",
+        type=int,
+        default=2
+    )
+
+    parser.add_argument(
+        "--matching-temperature",
+        type=float,
+        default=0.1
+    )
+
+    parser.add_argument(
+        "--matching-max-images",
+        type=int,
+        default=50,
+        help="Maximum number of IR images to visualize."
+    )
+
+    parser.add_argument(
+        "--matching-output-dir",
+        type=str,
+        default="output/prototype_matching"
     )
 
     return parser
@@ -1204,6 +1256,694 @@ def do_build_prototype_bank(
     return prototype_bank
 
 
+def save_prototype_matching_visualization(
+    image,
+    result,
+    sample_idx,
+    save_path
+):
+    """
+    Visualize dense cross-modal prototype matching.
+
+    image:
+        [C, H, W]
+
+    result:
+        Output of DenseCrossModalPrototypeMatching.
+    """
+
+    # ==========================================
+    # 1. Prepare IR image
+    # ==========================================
+
+    image = image.detach().float().cpu()
+
+    if image.ndim == 3:
+        image = image.mean(dim=0)
+
+    image = image.numpy()
+
+    # Display normalization only.
+    # Does not affect model input.
+
+    image = (
+        image - image.min()
+    ) / (
+        image.max() - image.min() + 1e-6
+    )
+
+    H, W = image.shape
+
+    # ==========================================
+    # 2. Extract semantic response maps
+    # ==========================================
+
+    fg_score = result["fg_score"][
+        sample_idx
+    ].detach().float().cpu().numpy()
+
+    bg_score = result["bg_score"][
+        sample_idx
+    ].detach().float().cpu().numpy()
+
+    semantic_margin = result["semantic_margin"][
+        sample_idx
+    ].detach().float().cpu().numpy()
+
+    vehicle_response = result["vehicle_response"][
+        sample_idx
+    ].detach().float().cpu().numpy()
+
+    # Upsample response map for visualization only.
+
+    response_up = F.interpolate(
+        result["vehicle_response"][
+            sample_idx:sample_idx + 1
+        ].unsqueeze(1),
+        size=(H, W),
+        mode="bilinear",
+        align_corners=False
+    )
+
+    response_up = (
+        response_up[0, 0]
+        .detach()
+        .float()
+        .cpu()
+        .numpy()
+    )
+
+    # ==========================================
+    # 3. Visualization
+    # ==========================================
+
+    fig, axes = plt.subplots(
+        2, 3,
+        figsize=(16, 10)
+    )
+
+    # Original IR image
+
+    axes[0, 0].imshow(
+        image,
+        cmap="gray",
+        vmin=0,
+        vmax=1
+    )
+
+    axes[0, 0].set_title(
+        "Original IR Image"
+    )
+
+    # Foreground similarity
+
+    im1 = axes[0, 1].imshow(
+        fg_score,
+        cmap="viridis",
+        vmin=-1,
+        vmax=1
+    )
+
+    axes[0, 1].set_title(
+        "Foreground Similarity"
+    )
+
+    fig.colorbar(
+        im1,
+        ax=axes[0, 1],
+        fraction=0.046,
+        pad=0.04
+    )
+
+    # Background similarity
+
+    im2 = axes[0, 2].imshow(
+        bg_score,
+        cmap="viridis",
+        vmin=-1,
+        vmax=1
+    )
+
+    axes[0, 2].set_title(
+        "Background Similarity"
+    )
+
+    fig.colorbar(
+        im2,
+        ax=axes[0, 2],
+        fraction=0.046,
+        pad=0.04
+    )
+
+    # Foreground-background margin
+
+    im3 = axes[1, 0].imshow(
+        semantic_margin,
+        cmap="RdBu_r",
+        vmin=-0.5,
+        vmax=0.5
+    )
+
+    axes[1, 0].set_title(
+        "Semantic Margin"
+    )
+
+    fig.colorbar(
+        im3,
+        ax=axes[1, 0],
+        fraction=0.046,
+        pad=0.04,
+        extend="both"
+    )
+
+    # Vehicle semantic response
+
+    im4 = axes[1, 1].imshow(
+        vehicle_response,
+        cmap="jet",
+        vmin=0,
+        vmax=1
+    )
+
+    axes[1, 1].set_title(
+        "Vehicle Semantic Response"
+    )
+
+    fig.colorbar(
+        im4,
+        ax=axes[1, 1],
+        fraction=0.046,
+        pad=0.04
+    )
+
+    # Response overlay
+
+    axes[1, 2].imshow(
+        image,
+        cmap="gray",
+        vmin=0,
+        vmax=1
+    )
+
+    axes[1, 2].imshow(
+        response_up,
+        cmap="jet",
+        alpha=0.45,
+        vmin=0,
+        vmax=1
+    )
+
+    axes[1, 2].set_title(
+        "Semantic Response Overlay"
+    )
+
+    for ax in axes.flat:
+        ax.axis("off")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        save_path,
+        dpi=200,
+        bbox_inches="tight"
+    )
+
+    plt.close(fig)
+
+
+
+@torch.no_grad()
+def do_eval_prototype_matching(cfg, model, args):
+
+    print("\n" + "=" * 70)
+    print("Dense Cross-modal Prototype Matching")
+    print("=" * 70)
+
+    device = next(model.parameters()).device
+
+    model.eval()
+
+    # ==========================================
+    # 1. Load RGB prototype bank
+    # ==========================================
+
+    bank_path = args.prototype_bank_path
+
+    if not os.path.isfile(bank_path):
+        raise FileNotFoundError(bank_path)
+
+    bank = torch.load(
+        bank_path,
+        map_location="cpu"
+    )
+
+    fg_prototypes = bank[
+        "foreground"
+    ].float().to(device)
+
+    bg_prototypes = bank[
+        "background"
+    ].float().to(device)
+
+    print("Prototype bank:", bank_path)
+
+    print(
+        "FG prototypes:",
+        fg_prototypes.shape
+    )
+
+    print(
+        "BG prototypes:",
+        bg_prototypes.shape
+    )
+
+    print(
+        "Bank metadata:",
+        bank.get("metadata", {})
+    )
+
+    # ==========================================
+    # 2. Build unlabeled IR dataset
+    # ==========================================
+
+    ir_dataset = UnlabeledIRDataset(
+        root=args.ir_root,
+        split="train",
+        img_size=672
+    )
+
+    ir_loader = DataLoader(
+        ir_dataset,
+        batch_size=args.ir_batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=True,
+        drop_last=False
+    )
+
+    print("IR dataset size:", len(ir_dataset))
+
+    print("IR batch size:", args.ir_batch_size)
+
+    if len(ir_dataset) == 0:
+        raise RuntimeError("IR dataset is empty.")
+
+    if args.matching_max_images <= 0:
+        raise ValueError(
+            "matching-max-images must be positive."
+        )
+
+    # ==========================================
+    # 3. Initialize dense prototype matcher
+    # ==========================================
+
+    matcher = DenseCrossModalPrototypeMatching(
+        aggregation=args.matching_aggregation,
+        topk=args.matching_topk,
+        aggregation_temperature=0.1,
+        response_temperature=args.matching_temperature
+    ).to(device)
+
+    matcher.eval()
+
+    print(
+        "Aggregation:",
+        args.matching_aggregation
+    )
+
+    print(
+        "Response temperature:",
+        args.matching_temperature
+    )
+
+    # ==========================================
+    # 4. Create output directories
+    # ==========================================
+
+    output_dir = args.matching_output_dir
+
+    vis_dir = os.path.join(
+        output_dir,
+        "visualizations"
+    )
+
+    maps_dir = os.path.join(
+        output_dir,
+        "response_maps"
+    )
+
+    os.makedirs(vis_dir, exist_ok=True)
+
+    os.makedirs(maps_dir, exist_ok=True)
+
+    # ==========================================
+    # 5. Initialize statistics
+    # ==========================================
+
+    total_images = 0
+
+    total_tokens = 0
+
+    fg_score_sum = 0.0
+
+    bg_score_sum = 0.0
+
+    margin_sum = 0.0
+
+    response_sum = 0.0
+
+    positive_margin_count = 0
+
+    fg_usage = torch.zeros(
+        fg_prototypes.shape[0],
+        dtype=torch.long
+    )
+
+    bg_usage = torch.zeros(
+        bg_prototypes.shape[0],
+        dtype=torch.long
+    )
+
+    # ==========================================
+    # 6. Dense cross-modal prototype matching
+    # ==========================================
+
+    for batch_idx, ir_data in enumerate(ir_loader):
+
+        # --------------------------------------
+        # 6.1 Obtain IR images
+        # --------------------------------------
+
+        if isinstance(ir_data, dict):
+
+            ir_images = ir_data["img"]
+
+        elif isinstance(ir_data, torch.Tensor):
+
+            ir_images = ir_data
+
+        elif isinstance(ir_data, (list, tuple)):
+
+            ir_images = ir_data[0]
+
+        else:
+
+            raise TypeError(
+                f"Unsupported IR batch: {type(ir_data)}"
+            )
+
+        remaining = (
+            args.matching_max_images
+            - total_images
+        )
+
+        if remaining <= 0:
+            break
+
+        ir_images = ir_images[:remaining]
+
+        ir_images = ir_images.to(
+            device,
+            non_blocking=True
+        )
+
+        # --------------------------------------
+        # 6.2 Extract native DINOv2 patch features
+        # --------------------------------------
+
+        ir_features = model(
+            ir_images,
+            mode="dense_features",
+            modality="ir",
+            layer_idx=args.prototype_layer,
+            normalize=False
+        )
+
+        if not torch.isfinite(ir_features).all():
+            raise RuntimeError(
+                "Non-finite IR dense features."
+            )
+
+        if batch_idx == 0:
+
+            print(
+                "IR input shape:",
+                ir_images.shape
+            )
+
+            print(
+                "IR dense feature shape:",
+                ir_features.shape
+            )
+
+        # --------------------------------------
+        # 6.3 Dense prototype matching
+        # --------------------------------------
+
+        result = matcher(
+            ir_features,
+            fg_prototypes,
+            bg_prototypes
+        )
+
+        
+
+        fg_score = result["fg_score"]
+
+        bg_score = result["bg_score"]
+
+        semantic_margin = result["semantic_margin"]
+
+        vehicle_response = result["vehicle_response"]
+
+        if not torch.isfinite(vehicle_response).all():
+            raise RuntimeError(
+                "Non-finite semantic response."
+            )
+
+
+        # --------------------------------------
+        # 6.4 Collect statistics
+        # --------------------------------------
+
+        total_tokens += fg_score.numel()
+
+        fg_score_sum += fg_score.sum().item()
+
+        bg_score_sum += bg_score.sum().item()
+
+        margin_sum += semantic_margin.sum().item()
+
+        response_sum += vehicle_response.sum().item()
+
+        positive_margin_count += (
+            semantic_margin > 0
+        ).sum().item()
+
+        fg_usage += torch.bincount(
+            result["fg_indices"]
+            .reshape(-1)
+            .cpu(),
+            minlength=fg_prototypes.shape[0]
+        )
+
+        bg_usage += torch.bincount(
+            result["bg_indices"]
+            .reshape(-1)
+            .cpu(),
+            minlength=bg_prototypes.shape[0]
+        )
+
+        # --------------------------------------
+        # 6.5 Save individual results
+        # --------------------------------------
+
+        B = ir_images.shape[0]
+
+        for sample_idx in range(B):
+
+            image_id = f"ir_{total_images:05d}"
+
+            save_path = os.path.join(
+                vis_dir,
+                image_id + ".png"
+            )
+
+            save_prototype_matching_visualization(
+                image=ir_images[sample_idx],
+                result=result,
+                sample_idx=sample_idx,
+                save_path=save_path
+            )
+
+            # Save original patch-level responses.
+
+            response_data = {
+
+                "fg_similarity":
+                    result["fg_similarity"][
+                        sample_idx
+                    ].cpu(),
+
+                "bg_similarity":
+                    result["bg_similarity"][
+                        sample_idx
+                    ].cpu(),
+
+                "fg_score":
+                    fg_score[sample_idx].cpu(),
+
+                "bg_score":
+                    bg_score[sample_idx].cpu(),
+
+                "semantic_margin":
+                    semantic_margin[
+                        sample_idx
+                    ].cpu(),
+
+                "vehicle_response":
+                    vehicle_response[
+                        sample_idx
+                    ].cpu(),
+
+                "fg_indices":
+                    result["fg_indices"][
+                        sample_idx
+                    ].cpu(),
+
+                "bg_indices":
+                    result["bg_indices"][
+                        sample_idx
+                    ].cpu(),
+
+                "dataset_index":
+                    total_images
+            }
+
+
+            
+            torch.save(
+                response_data,
+                os.path.join(
+                    maps_dir,
+                    image_id + ".pt"
+                )
+            )
+
+            total_images += 1
+
+            print(
+                f"[{total_images}/"
+                f"{args.matching_max_images}] "
+                f"FG={fg_score[sample_idx].mean().item():.4f} | "
+                f"BG={bg_score[sample_idx].mean().item():.4f} | "
+                f"Margin={semantic_margin[sample_idx].mean().item():.4f} | "
+                f"Response={vehicle_response[sample_idx].mean().item():.4f}"
+            )
+
+        if total_images >= args.matching_max_images:
+            break
+
+    # ==========================================
+    # 7. Final statistics
+    # ==========================================
+
+    if total_tokens == 0:
+        raise RuntimeError(
+            "No IR tokens were processed."
+        )
+
+    stats = {
+
+        "num_images": total_images,
+
+        "num_tokens": total_tokens,
+
+        "mean_fg_similarity":
+            fg_score_sum / total_tokens,
+
+        "mean_bg_similarity":
+            bg_score_sum / total_tokens,
+
+        "mean_semantic_margin":
+            margin_sum / total_tokens,
+
+        "mean_vehicle_response":
+            response_sum / total_tokens,
+
+        "positive_margin_ratio":
+            positive_margin_count / total_tokens,
+
+        "foreground_prototype_usage":
+            fg_usage.tolist(),
+
+        "background_prototype_usage":
+            bg_usage.tolist(),
+
+        "aggregation":
+            args.matching_aggregation,
+
+        "topk":
+            args.matching_topk,
+
+        "aggregation_temperature":
+            0.1,
+
+        "temperature":
+            args.matching_temperature,
+
+        "prototype_layer":
+            args.prototype_layer,
+
+        "checkpoint":
+            args.checkpoint,
+
+        "prototype_bank":
+            args.prototype_bank_path
+    }
+
+    
+    # ==========================================
+    # 8. Save statistics
+    # ==========================================
+
+    import json
+
+    stats_filename = "matching_statistics.json"
+
+    stats_path = os.path.join(
+        output_dir,
+        stats_filename
+    )
+
+    with open(
+        stats_path,
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            stats,
+            f,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    print("\n" + "=" * 70)
+    print("Dense Prototype Matching Finished")
+    print("=" * 70)
+
+    for key, value in stats.items():
+
+        print(f"{key}: {value}")
+
+    print("\nVisualizations:", vis_dir)
+
+    print("Response maps:", maps_dir)
+
+    print("Statistics:", stats_path)
+
+    return stats
 
 
 def do_train(cfg, model, args, resume=False):
@@ -1867,6 +2607,46 @@ def main(args):
     print("=====================================\n")
 
     logger.info("Model:\n{}".format(model))
+
+
+    # ==========================================
+    # Dense Cross-modal Prototype Matching
+    # ==========================================
+
+    if args.eval_prototype_matching:
+
+        checkpoint_path = args.checkpoint
+
+        if not os.path.isfile(checkpoint_path):
+
+            raise FileNotFoundError(
+                checkpoint_path
+            )
+
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location="cpu"
+        )
+
+        model.load_state_dict(
+            checkpoint["model"],
+            strict=True
+        )
+
+        print(
+            "Loaded AGME checkpoint:",
+            checkpoint_path
+        )
+
+        del checkpoint
+
+        model.eval()
+
+        return do_eval_prototype_matching(
+            cfg=cfg,
+            model=model,
+            args=args
+        )
 
 
     
