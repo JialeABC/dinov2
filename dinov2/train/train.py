@@ -38,6 +38,14 @@ from models.prototype.dense_matching import (
     DenseCrossModalPrototypeMatching
 )
 
+from models.prototype.confidence_mining import (
+    ConfidenceAwareSemanticRegionMining
+)
+
+from models.prototype.ampkt import (
+    AdaptiveMultiPrototypeKnowledgeTransfer
+)
+
 
 from models.dinov2_detector import (
     DINOv2Detector,
@@ -288,6 +296,72 @@ def get_args_parser(add_help: bool = True):
         "--matching-output-dir",
         type=str,
         default="output/prototype_matching"
+    )
+
+    
+    # ==========================================
+    # MPCSM: AMPKT Joint Fine-tuning
+    # ==========================================
+
+    parser.add_argument(
+        "--finetune-ampkt",
+        action="store_true",
+        help="Enable RGB-IR joint fine-tuning with AMPKT."
+    )
+
+    parser.add_argument(
+        "--lambda-proto",
+        type=float,
+        default=0.10,
+        help="Weight of IR prototype transfer loss."
+    )
+
+    parser.add_argument(
+        "--ampkt-temperature",
+        type=float,
+        default=0.10
+    )
+
+    parser.add_argument(
+        "--fg-response-threshold",
+        type=float,
+        default=0.65
+    )
+
+    parser.add_argument(
+        "--bg-response-threshold",
+        type=float,
+        default=0.35
+    )
+
+    parser.add_argument(
+        "--fg-similarity-threshold",
+        type=float,
+        default=0.50
+    )
+
+    parser.add_argument(
+        "--bg-similarity-threshold",
+        type=float,
+        default=0.50
+    )
+
+    parser.add_argument(
+        "--finetune-lr",
+        type=float,
+        default=1e-5
+    )
+
+    parser.add_argument(
+        "--finetune-epochs",
+        type=int,
+        default=10
+    )
+
+    parser.add_argument(
+    "--finetune-steps-per-epoch",
+    type=int,
+    default=None
     )
 
     return parser
@@ -2030,7 +2104,35 @@ def do_train(cfg, model, args, resume=False):
         save_to_disk=True
     )
 
-    start_iter = checkpointer.resume_or_load(cfg.MODEL.WEIGHTS, resume=resume).get("iteration", -1) + 1
+    # start_iter = checkpointer.resume_or_load(cfg.MODEL.WEIGHTS, resume=resume).get("iteration", -1) + 1
+    
+    # ==========================================
+    # Initialize training iteration
+    # ==========================================
+
+    if args.finetune_ampkt:
+
+        # The trained AGME checkpoint has already
+        # been loaded in main().
+        #
+        # Do not reload cfg.MODEL.WEIGHTS.
+        # Do not restore the old optimizer.
+
+        start_iter = 0
+
+        logger.info(
+            "AMPKT fine-tuning starts from iteration 0 "
+            "using the loaded AGME checkpoint."
+        )
+
+    else:
+
+        start_iter = (
+            checkpointer.resume_or_load(
+                cfg.MODEL.WEIGHTS,
+                resume=resume
+            ).get("iteration", -1) + 1
+        )
 
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
@@ -2172,6 +2274,141 @@ def do_train(cfg, model, args, resume=False):
     assert len(rgb_dataset) > 0
     assert len(ir_dataset) > 0
 
+    
+    # ==========================================
+    # Initialize MPCSM modules
+    # ==========================================
+
+    matcher = None
+    miner = None
+    transfer = None
+
+    fg_prototypes = None
+    bg_prototypes = None
+
+    if args.finetune_ampkt:
+
+        # --------------------------------------
+        # 1. Load fixed RGB prototype bank
+        # --------------------------------------
+
+        bank = torch.load(
+            args.prototype_bank_path,
+            map_location="cpu"
+        )
+
+        fg_prototypes = (
+            bank["foreground"]
+            .detach()
+            .float()
+            .to(device)
+        )
+
+        bg_prototypes = (
+            bank["background"]
+            .detach()
+            .float()
+            .to(device)
+        )
+
+        fg_prototypes.requires_grad_(False)
+        bg_prototypes.requires_grad_(False)
+
+        if fg_prototypes.ndim != 2:
+            raise ValueError(
+                "Invalid foreground prototype shape."
+            )
+
+        if bg_prototypes.ndim != 2:
+            raise ValueError(
+                "Invalid background prototype shape."
+            )
+
+        if fg_prototypes.shape[1] != 384:
+            raise ValueError(
+                "Foreground prototype dimension must be 384."
+            )
+
+        if bg_prototypes.shape[1] != 384:
+            raise ValueError(
+                "Background prototype dimension must be 384."
+            )
+
+        assert fg_prototypes.shape[0] > 0
+        assert bg_prototypes.shape[0] > 0
+
+        assert torch.isfinite(fg_prototypes).all()
+        assert torch.isfinite(bg_prototypes).all()
+
+        del bank
+
+        # --------------------------------------
+        # 2. Dense Cross-modal Prototype Matching
+        # --------------------------------------
+
+        matcher = DenseCrossModalPrototypeMatching(
+            aggregation=args.matching_aggregation,
+            topk=args.matching_topk,
+            aggregation_temperature=0.10,
+            response_temperature=args.matching_temperature
+        ).to(device)
+
+        # --------------------------------------
+        # 3. Confidence-aware Semantic Region Mining
+        # --------------------------------------
+
+        miner = ConfidenceAwareSemanticRegionMining(
+            fg_response_threshold=(
+                args.fg_response_threshold
+            ),
+            bg_response_threshold=(
+                args.bg_response_threshold
+            ),
+            fg_similarity_threshold=(
+                args.fg_similarity_threshold
+            ),
+            bg_similarity_threshold=(
+                args.bg_similarity_threshold
+            ),
+            use_similarity_constraint=True
+        ).to(device)
+
+        # --------------------------------------
+        # 4. Adaptive Multi-Prototype Knowledge Transfer
+        # --------------------------------------
+
+        transfer = AdaptiveMultiPrototypeKnowledgeTransfer(
+            prototype_temperature=args.ampkt_temperature
+        ).to(device)
+
+        matcher.eval()
+        miner.eval()
+        transfer.eval()
+
+        print("\n" + "=" * 65)
+        print("MPCSM Modules Initialized")
+        print("=" * 65)
+
+        print("FG prototypes:", fg_prototypes.shape)
+        print("BG prototypes:", bg_prototypes.shape)
+
+        print("Matching aggregation:", args.matching_aggregation)
+        print("Matching topk:", args.matching_topk)
+        print("Matching temperature:", args.matching_temperature)
+
+        print("FG response threshold:", args.fg_response_threshold)
+        print("BG response threshold:", args.bg_response_threshold)
+
+        print("FG similarity threshold:", args.fg_similarity_threshold)
+        print("BG similarity threshold:", args.bg_similarity_threshold)
+
+        print("AMPKT temperature:", args.ampkt_temperature)
+        print("Lambda prototype:", args.lambda_proto)
+
+        print("RGB prototype bank is fixed.")
+
+        print("=" * 65)
+
 
     # training loop
 
@@ -2199,7 +2436,11 @@ def do_train(cfg, model, args, resume=False):
     early_stop_best = -1.0
 
     # 每三个 epoch 验证一次
-    eval_period = 3 * OFFICIAL_EPOCH_LENGTH
+    # eval_period = 3 * OFFICIAL_EPOCH_LENGTH
+    if args.finetune_ampkt:
+        eval_period = OFFICIAL_EPOCH_LENGTH
+    else:
+        eval_period = 3 * OFFICIAL_EPOCH_LENGTH
 
     rgb_val_root = args.rgb_root
     ir_val_root = args.ir_root
@@ -2286,48 +2527,178 @@ def do_train(cfg, model, args, resume=False):
                 if "loss" in k
             )
 
+            
             # ======================================
-            # 2. IR 无标注特征提取
+            # 2. IR Prototype Knowledge Transfer
             # ======================================
 
-            # 当前阶段只检查红外前向传播
-            # 暂时不计算红外梯度，节省显存
-            if iteration == start_iter:
+            loss_proto = loss_det.new_zeros(())
+
+            fg_ratio = 0.0
+            bg_ratio = 0.0
+            uncertain_ratio = 0.0
+
+            num_fg_tokens = 0
+            mean_proto_cosine = 0.0
+            mean_max_proto_weight = 0.0
+
+            if args.finetune_ampkt:
+
+                # ----------------------------------
+                # 2.1 Extract trainable IR features
+                # ----------------------------------
+
+                ir_dense_features = model(
+                    ir_images,
+                    mode="dense_features",
+                    modality="ir",
+                    layer_idx=args.prototype_layer,
+                    normalize=False
+                )
+
+                if not ir_dense_features.requires_grad:
+                    raise RuntimeError(
+                        "IR dense features do not require gradients."
+                    )
+
+                if not torch.isfinite(ir_dense_features).all():
+                    raise RuntimeError(
+                        "Non-finite IR dense features."
+                    )
+
+                # ----------------------------------
+                # 2.2 DCPM + CSRM
+                # ----------------------------------
+
+                # Matching and region selection
+                # are detached semantic supervision.
 
                 with torch.no_grad():
 
-                    ir_features = model(
-                        ir_images,
-                        mode="features",
-                        modality="ir"
+                    matching_results = matcher(
+                        ir_dense_features.detach(),
+                        fg_prototypes,
+                        bg_prototypes
                     )
 
-                    ir_dense_features = ir_features[-1]
+                    mining_results = miner(
+                        matching_results
+                    )
 
-                    print("\n========== Dual Modality Check ==========")
+                # ----------------------------------
+                # 2.3 AMPKT loss
+                # ----------------------------------
+
+                # Use the original IR features here.
+                # Do not detach ir_dense_features.
+
+                transfer_results = transfer(
+                    ir_features=ir_dense_features,
+                    fg_prototypes=fg_prototypes,
+                    matching_results=matching_results,
+                    mining_results=mining_results
+                )
+
+                loss_proto = transfer_results[
+                    "loss_proto"
+                ]
+
+                if not torch.isfinite(loss_proto):
+                    raise RuntimeError(
+                        "Non-finite AMPKT loss."
+                    )
+
+                # ----------------------------------
+                # 2.4 Statistics
+                # ----------------------------------
+
+                fg_ratio = (
+                    mining_results["fg_mask"]
+                    .float()
+                    .mean()
+                    .item()
+                )
+
+                bg_ratio = (
+                    mining_results["bg_mask"]
+                    .float()
+                    .mean()
+                    .item()
+                )
+
+                uncertain_ratio = (
+                    mining_results["uncertain_mask"]
+                    .float()
+                    .mean()
+                    .item()
+                )
+
+                num_fg_tokens = transfer_results[
+                    "num_fg_tokens"
+                ]
+
+                mean_proto_cosine = transfer_results[
+                    "mean_cosine_similarity"
+                ]
+
+                mean_max_proto_weight = transfer_results[
+                    "mean_max_prototype_weight"
+                ]
+
+                if iteration == start_iter:
+
+                    print("\n" + "=" * 65)
+                    print("AMPKT Joint Training Check")
+                    print("=" * 65)
 
                     print("RGB images:", rgb_images.shape)
                     print("IR images:", ir_images.shape)
-                    print("IR dense features:", ir_dense_features.shape)
-                    print("Detection loss:", loss_det.detach().item())
 
-                    assert torch.isfinite(ir_dense_features).all()
+                    print(
+                        "IR dense features:",
+                        ir_dense_features.shape
+                    )
 
-                    print("=========================================\n")
+                    print(
+                        "IR requires_grad:",
+                        ir_dense_features.requires_grad
+                    )
 
-                    del ir_features, ir_dense_features
+                    print("Reliable FG tokens:", num_fg_tokens)
+
+                    print("FG ratio:", fg_ratio)
+                    print("BG ratio:", bg_ratio)
+                    print("Uncertain ratio:", uncertain_ratio)
+
+                    print("Detection loss:", loss_det.item())
+                    print("Prototype loss:", loss_proto.item())
+
+                    print(
+                        "Weighted prototype loss:",
+                        args.lambda_proto * loss_proto.item()
+                    )
+
+                    print("=" * 65)
 
             # ======================================
-            # 3. Prototype Transfer Loss（待实现）
+            # 3. Joint training objective
             # ======================================
 
-            # loss_transfer = ...
+            if args.finetune_ampkt:
 
-            # 当前阶段只有 RGB 检测损失
-            total_loss = loss_det
+                total_loss = (
+                    loss_det
+                    + args.lambda_proto * loss_proto
+                )
 
-            # 后续完整联合训练：
-            # total_loss = loss_det + lambda_transfer * loss_transfer
+            else:
+
+                total_loss = loss_det
+
+            if not torch.isfinite(total_loss):
+                raise RuntimeError(
+                    "Non-finite total training loss."
+                )
 
         # ======================================
         # 4. 反向传播
@@ -2345,26 +2716,37 @@ def do_train(cfg, model, args, resume=False):
 
         if iteration - start_iter < 5:
 
+            agme_has_valid_gradient = False
+
             print("\n========== AGME Gradient Check ==========")
 
             for name, param in agme_named_params:
 
                 grad = param.grad
 
-                assert grad is not None, (
-                    f"AGME parameter has no gradient: {name}"
-                )
+                if grad is None:
+
+                    print(f"{name}: grad=None")
+
+                    continue
 
                 grad_norm = (
                     grad.detach().float().norm().item()
                     / fp16_scaler.get_scale()
                 )
 
+                if (
+                    math.isfinite(grad_norm)
+                    and grad_norm > 0
+                ):
+                    agme_has_valid_gradient = True
+
                 print(
                     f"{name}: "
                     f"grad_norm={grad_norm:.8e}"
                 )
 
+                
                 # 分别检查 RGB 和 IR 模态先验
                 if name.endswith("modality_embed"):
 
@@ -2381,6 +2763,25 @@ def do_train(cfg, model, args, resume=False):
                     print(f"RGB embedding grad: {grad_rgb:.8e}")
                     print(f"IR embedding grad:  {grad_ir:.8e}")
 
+                    # 新增：AMPKT 红外模态梯度检查
+                    if (
+                        args.finetune_ampkt
+                        and args.lambda_proto > 0
+                        and num_fg_tokens > 0
+                    ):
+                        assert math.isfinite(grad_ir), (
+                            "Non-finite IR embedding gradient."
+                        )
+
+                        if grad_ir == 0:
+                            print(
+                                "Warning: IR embedding "
+                                "gradient is zero."
+                            )
+
+            assert agme_has_valid_gradient, (
+                "No finite non-zero AGME gradient found."
+            )
             # 检查 DINOv2 原始冻结参数
             for name, param in model.backbone.named_parameters():
 
@@ -2416,15 +2817,56 @@ def do_train(cfg, model, args, resume=False):
         # 8. 记录损失
         # ======================================
 
+        
         metric_logger.update(
             loss=total_loss.detach().item(),
-            loss_rpn_cls=loss_dict["loss_rpn_cls"].detach().item(),
-            loss_rpn_bbox=loss_dict["loss_rpn_bbox"].detach().item(),
-            loss_cls=loss_dict["loss_cls"].detach().item(),
-            loss_bbox=loss_dict["loss_bbox"].detach().item(),
+
+            loss_det=loss_det.detach().item(),
+
+            loss_proto=loss_proto.detach().item(),
+
+            loss_proto_weighted=(
+                args.lambda_proto
+                * loss_proto.detach().item()
+                if args.finetune_ampkt else 0.0
+            ),
+
+            loss_rpn_cls=(
+                loss_dict["loss_rpn_cls"]
+                .detach().item()
+            ),
+
+            loss_rpn_bbox=(
+                loss_dict["loss_rpn_bbox"]
+                .detach().item()
+            ),
+
+            loss_cls=(
+                loss_dict["loss_cls"]
+                .detach().item()
+            ),
+
+            loss_bbox=(
+                loss_dict["loss_bbox"]
+                .detach().item()
+            ),
+
+            fg_ratio=fg_ratio,
+            bg_ratio=bg_ratio,
+            uncertain_ratio=uncertain_ratio,
+
+            num_fg_tokens=num_fg_tokens,
+
             lr=lr,
             wd=wd
         )
+
+        if args.finetune_ampkt and num_fg_tokens > 0:
+
+            metric_logger.update(
+                proto_cosine=mean_proto_cosine,
+                proto_max_weight=mean_max_proto_weight
+            )
         # ======================================
         # 9. 保存模型
         # ======================================
@@ -2440,13 +2882,28 @@ def do_train(cfg, model, args, resume=False):
             or (iteration + 1) == max_iter
         ):
 
+            
+            # ======================================
+            # Select validation modality
+            # ======================================
+
+            if args.finetune_ampkt:
+
+                val_root = ir_val_root
+                val_modality = "ir"
+
+            else:
+
+                val_root = rgb_val_root
+                val_modality = "rgb"
+
             val_results = do_evaluate(
                 cfg=cfg,
                 model=model,
-                root=rgb_val_root,
+                root=val_root,
                 split="val",
                 img_size=672,
-                modality="rgb"
+                modality=val_modality
             )
 
             current_map = val_results["mAP50"]
@@ -2788,7 +3245,146 @@ def main(args):
 
         return results
 
-    do_train(cfg, model, args=args, resume=not args.no_resume)
+    # do_train(cfg, model, args=args, resume=not args.no_resume)
+    
+    # ==========================================
+    # AMPKT Joint Fine-tuning
+    # ==========================================
+
+    if args.finetune_ampkt:
+
+        if not os.path.isfile(args.checkpoint):
+            raise FileNotFoundError(
+                args.checkpoint
+            )
+
+        if not os.path.isfile(args.prototype_bank_path):
+            raise FileNotFoundError(
+                args.prototype_bank_path
+            )
+
+        if not math.isfinite(args.lambda_proto) or args.lambda_proto < 0:
+            raise ValueError(
+                "lambda-proto must be finite and non-negative."
+            )
+
+        if not math.isfinite(args.finetune_lr) or args.finetune_lr <= 0:
+            raise ValueError(
+                "finetune-lr must be finite and positive."
+            )
+
+        if args.finetune_epochs <= 0:
+            raise ValueError(
+                "finetune-epochs must be positive."
+            )
+
+        # Protect the original AGME checkpoint
+        checkpoint_dir = Path(
+            args.checkpoint
+        ).resolve().parent
+
+        output_dir = Path(
+            cfg.train.output_dir
+        ).resolve()
+
+        if output_dir == checkpoint_dir:
+            raise ValueError(
+                "Fine-tuning must use a new output directory."
+            )
+
+        if (output_dir / "model_best.pth").exists():
+            raise FileExistsError(
+                "The fine-tuning output directory already "
+                "contains model_best.pth. Use a new directory."
+            )
+
+        # --------------------------------------
+        # Load the trained AGME detector
+        # --------------------------------------
+
+        checkpoint = torch.load(
+            args.checkpoint,
+            map_location="cpu"
+        )
+
+        model.load_state_dict(
+            checkpoint["model"],
+            strict=True
+        )
+
+        del checkpoint
+
+        # --------------------------------------
+        # Freeze original DINOv2 backbone
+        # --------------------------------------
+
+        for param in model.backbone.parameters():
+            param.requires_grad = False
+
+        # Unfreeze AGME
+        for param in model.backbone.agme.parameters():
+            param.requires_grad = True
+
+        # Keep Identity Adapter fixed
+        for param in model.modality_adapter.parameters():
+            param.requires_grad = False
+
+        # --------------------------------------
+        # Fine-tuning configuration
+        # --------------------------------------
+
+        cfg.optim.lr = args.finetune_lr
+        cfg.optim.min_lr = args.finetune_lr * 0.01
+
+        cfg.optim.epochs = args.finetune_epochs
+
+        if args.finetune_steps_per_epoch is not None:
+
+            if args.finetune_steps_per_epoch <= 0:
+                raise ValueError(
+                    "finetune-steps-per-epoch must be positive."
+                )
+
+            cfg.train.OFFICIAL_EPOCH_LENGTH = (
+                args.finetune_steps_per_epoch
+            )
+
+        cfg.optim.warmup_epochs = 1
+
+        cfg.optim.freeze_last_layer_epochs = 0
+
+        print("\n" + "=" * 65)
+        print("AMPKT Joint Fine-tuning")
+        print("=" * 65)
+
+        print("Initial checkpoint:", args.checkpoint)
+        print("Prototype bank:", args.prototype_bank_path)
+        print("Output directory:", cfg.train.output_dir)
+
+        print("Fine-tuning LR:", cfg.optim.lr)
+        print("Fine-tuning epochs:", cfg.optim.epochs)
+        print("Lambda prototype:", args.lambda_proto)
+
+        print("Original DINOv2: Frozen")
+        print("AGME: Trainable")
+        print("Modality Adapter: Fixed")
+
+        print("=" * 65)
+
+        return do_train(
+            cfg,
+            model,
+            args=args,
+            resume=False
+        )
+
+    # Original training entry
+    return do_train(
+        cfg,
+        model,
+        args=args,
+        resume=not args.no_resume
+    )
 
 
 if __name__ == "__main__":
