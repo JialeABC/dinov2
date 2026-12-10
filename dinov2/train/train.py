@@ -46,6 +46,9 @@ from models.prototype.ampkt import (
     AdaptiveMultiPrototypeKnowledgeTransfer
 )
 
+from models.prototype.semantic_discrimination import (
+    ForegroundBackgroundSemanticDiscrimination
+)
 
 from models.dinov2_detector import (
     DINOv2Detector,
@@ -362,6 +365,30 @@ def get_args_parser(add_help: bool = True):
     "--finetune-steps-per-epoch",
     type=int,
     default=None
+    )
+
+    # ==========================================
+    # MPCSM: FGSD Configuration
+    # ==========================================
+
+    parser.add_argument(
+        "--lambda-fb",
+        type=float,
+        default=0.0,
+        help="Weight of foreground-background discrimination loss."
+    )
+
+    parser.add_argument(
+        "--discrimination-temperature",
+        type=float,
+        default=0.10
+    )
+
+    parser.add_argument(
+        "--fb-loss-mode",
+        type=str,
+        default="global",
+        choices=["global", "balanced"]
     )
 
     return parser
@@ -2282,6 +2309,7 @@ def do_train(cfg, model, args, resume=False):
     matcher = None
     miner = None
     transfer = None
+    discriminator = None
 
     fg_prototypes = None
     bg_prototypes = None
@@ -2381,6 +2409,24 @@ def do_train(cfg, model, args, resume=False):
             prototype_temperature=args.ampkt_temperature
         ).to(device)
 
+        # --------------------------------------
+        # 5. Foreground-Background Semantic
+        #    Discrimination
+        # --------------------------------------
+
+        if args.lambda_fb > 0:
+
+            discriminator = (
+                ForegroundBackgroundSemanticDiscrimination(
+                    discrimination_temperature=(
+                        args.discrimination_temperature
+                    ),
+                    loss_mode=args.fb_loss_mode
+                ).to(device)
+            )
+
+            discriminator.eval()
+
         matcher.eval()
         miner.eval()
         transfer.eval()
@@ -2404,6 +2450,11 @@ def do_train(cfg, model, args, resume=False):
 
         print("AMPKT temperature:", args.ampkt_temperature)
         print("Lambda prototype:", args.lambda_proto)
+        
+        print("FGSD enabled:", discriminator is not None)
+        print("FGSD temperature:", args.discrimination_temperature)
+        print("FGSD loss mode:", args.fb_loss_mode)
+        print("Lambda FB:", args.lambda_fb)
 
         print("RGB prototype bank is fixed.")
 
@@ -2534,6 +2585,22 @@ def do_train(cfg, model, args, resume=False):
 
             loss_proto = loss_det.new_zeros(())
 
+            loss_fb = loss_det.new_zeros(())
+
+            num_bg_tokens = 0
+
+            mean_fg_probability = 0.0
+            mean_bg_probability = 0.0
+
+            mean_fg_loss = 0.0
+            mean_bg_loss = 0.0
+
+            fg_loss_contribution = 0.0
+            bg_loss_contribution = 0.0
+
+            fg_loss_share = 0.0
+            bg_loss_share = 0.0
+
             fg_ratio = 0.0
             bg_ratio = 0.0
             uncertain_ratio = 0.0
@@ -2608,6 +2675,79 @@ def do_train(cfg, model, args, resume=False):
                         "Non-finite AMPKT loss."
                     )
 
+                
+                # ----------------------------------
+                # 2.4 FGSD loss
+                # ----------------------------------
+
+                if discriminator is not None:
+
+                    discrimination_results = discriminator(
+                        ir_features=ir_dense_features,
+                        fg_prototypes=fg_prototypes,
+                        bg_prototypes=bg_prototypes,
+                        mining_results=mining_results
+                    )
+
+                    loss_fb = discrimination_results[
+                        "loss_fb"
+                    ]
+
+                    if not torch.isfinite(loss_fb):
+                        raise RuntimeError(
+                            "Non-finite FGSD loss."
+                        )
+
+                    if not loss_fb.requires_grad:
+                        raise RuntimeError(
+                            "FGSD loss does not require gradients."
+                        )
+
+                    num_bg_tokens = discrimination_results[
+                        "num_bg_tokens"
+                    ]
+
+                    mean_fg_probability = discrimination_results[
+                        "mean_fg_probability"
+                    ]
+
+                    mean_bg_probability = discrimination_results[
+                        "mean_bg_probability"
+                    ]
+
+                    mean_fg_loss = discrimination_results[
+                        "mean_fg_loss"
+                    ]
+
+                    mean_bg_loss = discrimination_results[
+                        "mean_bg_loss"
+                    ]
+
+                    fg_loss_contribution = discrimination_results[
+                        "fg_loss_contribution"
+                    ]
+
+                    bg_loss_contribution = discrimination_results[
+                        "bg_loss_contribution"
+                    ]
+
+                    contribution_sum = (
+                        fg_loss_contribution
+                        + bg_loss_contribution
+                    )
+
+                    if contribution_sum > 0:
+
+                        fg_loss_share = (
+                            fg_loss_contribution
+                            / contribution_sum
+                        )
+
+                        bg_loss_share = (
+                            bg_loss_contribution
+                            / contribution_sum
+                        )
+
                 # ----------------------------------
                 # 2.4 Statistics
                 # ----------------------------------
@@ -2648,7 +2788,7 @@ def do_train(cfg, model, args, resume=False):
                 if iteration == start_iter:
 
                     print("\n" + "=" * 65)
-                    print("AMPKT Joint Training Check")
+                    print("MPCSM Joint Training Check")
                     print("=" * 65)
 
                     print("RGB images:", rgb_images.shape)
@@ -2673,6 +2813,27 @@ def do_train(cfg, model, args, resume=False):
                     print("Detection loss:", loss_det.item())
                     print("Prototype loss:", loss_proto.item())
 
+                    if discriminator is not None:
+
+                        print("FGSD loss:", loss_fb.item())
+
+                        print(
+                            "Weighted FGSD loss:",
+                            args.lambda_fb * loss_fb.item()
+                        )
+
+                        print("FGSD mode:", args.fb_loss_mode)
+                        print("Reliable BG tokens:", num_bg_tokens)
+
+                        print("Mean FG probability:", mean_fg_probability)
+                        print("Mean BG probability:", mean_bg_probability)
+
+                        print("Mean FG loss:", mean_fg_loss)
+                        print("Mean BG loss:", mean_bg_loss)
+
+                        print(f"FG loss share: {fg_loss_share:.2%}")
+                        print(f"BG loss share: {bg_loss_share:.2%}")
+
                     print(
                         "Weighted prototype loss:",
                         args.lambda_proto * loss_proto.item()
@@ -2689,6 +2850,7 @@ def do_train(cfg, model, args, resume=False):
                 total_loss = (
                     loss_det
                     + args.lambda_proto * loss_proto
+                    + args.lambda_fb * loss_fb
                 )
 
             else:
@@ -2764,10 +2926,23 @@ def do_train(cfg, model, args, resume=False):
                     print(f"IR embedding grad:  {grad_ir:.8e}")
 
                     # 新增：AMPKT 红外模态梯度检查
+                    # MPCSM IR modality gradient check
                     if (
                         args.finetune_ampkt
-                        and args.lambda_proto > 0
-                        and num_fg_tokens > 0
+                        and (
+                            (
+                                args.lambda_proto > 0
+                                and num_fg_tokens > 0
+                            )
+                            or
+                            (
+                                args.lambda_fb > 0
+                                and (
+                                    num_fg_tokens
+                                    + num_bg_tokens
+                                ) > 0
+                            )
+                        )
                     ):
                         assert math.isfinite(grad_ir), (
                             "Non-finite IR embedding gradient."
@@ -2824,6 +2999,29 @@ def do_train(cfg, model, args, resume=False):
             loss_det=loss_det.detach().item(),
 
             loss_proto=loss_proto.detach().item(),
+
+            
+            loss_fb=loss_fb.detach().item(),
+
+            loss_fb_weighted=(
+                args.lambda_fb
+                * loss_fb.detach().item()
+                if args.finetune_ampkt else 0.0
+            ),
+
+            num_bg_tokens=num_bg_tokens,
+
+            fb_fg_probability=mean_fg_probability,
+            fb_bg_probability=mean_bg_probability,
+
+            fb_fg_loss=mean_fg_loss,
+            fb_bg_loss=mean_bg_loss,
+
+            fb_fg_contribution=fg_loss_contribution,
+            fb_bg_contribution=bg_loss_contribution,
+
+            fb_fg_loss_share=fg_loss_share,
+            fb_bg_loss_share=bg_loss_share,
 
             loss_proto_weighted=(
                 args.lambda_proto
@@ -2994,6 +3192,12 @@ def do_train(cfg, model, args, resume=False):
 
 
 def main(args):
+
+    if args.lambda_fb != 0 and not args.finetune_ampkt:
+        raise ValueError(
+            "FGSD requires --finetune-ampkt."
+        )
+
     cfg = setup(args)
     cfg.student.arch = "vit_small"
     cfg.student.patch_size = 14
@@ -3266,6 +3470,22 @@ def main(args):
         if not math.isfinite(args.lambda_proto) or args.lambda_proto < 0:
             raise ValueError(
                 "lambda-proto must be finite and non-negative."
+            )
+
+        if (
+            not math.isfinite(args.lambda_fb)
+            or args.lambda_fb < 0
+        ):
+            raise ValueError(
+                "lambda-fb must be finite and non-negative."
+            )
+
+        if (
+            not math.isfinite(args.discrimination_temperature)
+            or args.discrimination_temperature <= 0
+        ):
+            raise ValueError(
+                "discrimination-temperature must be finite and positive."
             )
 
         if not math.isfinite(args.finetune_lr) or args.finetune_lr <= 0:
